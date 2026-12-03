@@ -15,6 +15,8 @@ import logging
 from trame_mcp.protocol import (
     CAPABILITIES_KEY,
     CLIENT_INFO_KEY,
+    DISABLED_REASON,
+    INVALID_REQUEST,
     JSONRPC_VERSION,
     MODERN_VERSIONS,
     PROGRESS_TOKEN,
@@ -25,6 +27,8 @@ from trame_mcp.protocol import (
     TOOLS_CALL,
     TOOLS_LIST,
     VERSION_KEY,
+    MCPDisabledError,
+    MCPError,
 )
 
 logger = logging.getLogger(__name__)
@@ -35,18 +39,6 @@ __all__ = ["MCPClient", "MCPError"]
 ENVELOPE = ("resultType", "_meta", "ttlMs", "cacheScope")
 
 
-class MCPError(Exception):
-    """Raised for a request the server cannot serve at all, such as a call to an
-    unknown tool. It carries the JSON-RPC error's ``code``, ``message`` and
-    ``data``. A tool that fails still returns a result, with ``isError`` set."""
-
-    def __init__(self, code, message, data=None):
-        super().__init__(message)
-        self.code = code
-        self.message = message
-        self.data = data
-
-
 class MCPClient:
     """A client for an agent inside the application's process, returned by
     ``server.mcp.client()``. It lists what agents see and makes the calls
@@ -54,7 +46,9 @@ class MCPClient:
 
     Results are the dicts MCP defines: a tool's result holds its ``content``,
     and ``isError`` when the tool failed, which an agent loop hands back to
-    its model. Requests the server cannot serve raise :class:`MCPError`.
+    its model. Requests the server cannot serve raise :class:`MCPError`, and
+    every request made while agent access is off raises its subclass
+    :class:`~trame_mcp.protocol.MCPDisabledError`.
     Cancelling the task that awaits a call cancels the call.
     """
 
@@ -71,7 +65,15 @@ class MCPClient:
     @property
     def instructions(self):
         """What agents receive when they connect: the application's text,
-        then the generated overview of what it exposes."""
+        then the generated overview of what it exposes. Raises
+        :class:`MCPDisabledError` while agent access is off, as every request
+        does."""
+        try:
+            self._mcp._check_enabled()
+        except MCPDisabledError:
+            raise
+        except PermissionError as e:  # refused by the launch flags
+            raise MCPError(INVALID_REQUEST, str(e)) from None
         return self._mcp._agent_instructions()
 
     async def list_tools(self) -> list[dict]:
@@ -147,5 +149,8 @@ class MCPClient:
         response = await self._mcp.protocol.handle(message, session=self, notify=notify)
         if "error" in response:
             error = response["error"]
-            raise MCPError(error["code"], error["message"], error.get("data"))
+            data = error.get("data")
+            if isinstance(data, dict) and data.get("reason") == DISABLED_REASON:
+                raise MCPDisabledError(error["message"])
+            raise MCPError(error["code"], error["message"], data)
         return {k: v for k, v in response["result"].items() if k not in ENVELOPE}

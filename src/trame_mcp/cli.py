@@ -18,7 +18,7 @@ The settings come in layers, each winning over the ones before it:
 
 The flags don't depend on when they are read, so ``server.mcp`` applies them
 as it is created, and the application's assignments to what they set are
-ignored. Once the server runs, only what ``--mcp-mutable`` names may change,
+ignored. Once the server runs, only what ``mcp.mutable`` names may change,
 whoever set it; by default, nothing. ``--mcp-mutable`` goes through the same
 layers. See :class:`trame_mcp.core.MCP`.
 
@@ -45,7 +45,6 @@ __all__ = [
     "app_defaults",
     "checked_names",
     "mutable_names",
-    "parse_boolean",
     "to_launch_options",
 ]
 
@@ -91,7 +90,7 @@ SECRET = "secret"
 #: The flag setting each launch option: those of :data:`MUTABLE_NAMES`, and
 #: :data:`SECRET`
 LAUNCH_FLAGS = {
-    ACTIVATE: _FLAGS[_MCP],
+    ACTIVATE: f"{_FLAGS[_MCP]} or --no-mcp",
     TRANSPORT: _FLAGS[_MCP_TRANSPORT],
     PERMISSION_ALLOW: _FLAGS[_MCP_PERMISSION_ALLOW],
     PERMISSION_DENY: _FLAGS[_MCP_PERMISSION_DENY],
@@ -105,22 +104,14 @@ ALL = "all"
 # Where argparse records the flags given on the command line
 _GIVEN = "_mcp_given"
 
-_TRUE = ("1", "true", "yes", "on")
-_FALSE = ("0", "false", "no", "off")
 
-
-def parse_boolean(value) -> bool:
-    """True for ``1``, ``true``, ``yes`` or ``on``, False for ``0``,
-    ``false``, ``no`` or ``off``, in any case; a boolean as it is. Anything
-    else raises ``ValueError``."""
+def _switch(value) -> bool:
+    """A switch's value (``--mcp``, ``--mcp-log``, ``--mcp-hide-secret``): True
+    or False, as the flag and its ``--no-`` form give it. Anything else, such as
+    a string given to ``server.cli.set_defaults()``, raises ``ValueError``."""
     if isinstance(value, bool):
         return value
-    text = str(value).strip().lower()
-    if text in _TRUE:
-        return True
-    if text in _FALSE:
-        return False
-    msg = f"expected true/false, yes/no, on/off or 1/0, got {value!r}"
+    msg = f"expected True or False, got {value!r}"
     raise ValueError(msg)
 
 
@@ -131,7 +122,8 @@ class LaunchOptions:
     (:func:`app_defaults`). None, or no permission named, leaves the choice to
     the layers below."""
 
-    #: ``--mcp``: agents may use the application (True) or not (False)
+    #: ``--mcp`` (True) or ``--no-mcp`` (False): whether agents may use the
+    #: application
     enabled: bool | None = None
     #: ``--mcp-transport``: the transport names, empty for ``none``
     transports: tuple[str, ...] | None = None
@@ -183,10 +175,11 @@ def to_launch_options(args) -> LaunchOptions:
 
 def app_defaults(args) -> LaunchOptions:
     """What the application set with ``server.cli.set_defaults()`` for the
-    flags of :func:`add_arguments` that the command line doesn't give. Values
-    are taken as the flags take them, or as Python values (a boolean, a list of
-    names); a wrong one raises ``ValueError``. ``mutable`` is reported, though
-    ``server.mcp`` reads them when the server starts."""
+    flags of :func:`add_arguments` that the command line doesn't give. A switch
+    (``mcp``, ``mcp_log``, ``mcp_hide_secret``) takes True or False; the others
+    take what their flag takes, or a list of names. A wrong value raises
+    ``ValueError``. ``mutable`` is reported, though ``server.mcp`` reads them
+    when the server starts."""
     given = _given(args)
     values = {dest: getattr(args, dest, None) for dest in _FLAGS if dest not in given}
     return _options(
@@ -213,7 +206,7 @@ def _options(values, label) -> LaunchOptions:
 
     options = {}
     if _MCP in values:
-        options["enabled"] = check(_MCP, parse_boolean)
+        options["enabled"] = check(_MCP, _switch)
     if _MCP_TRANSPORT in values:
         transports = check(_MCP_TRANSPORT, lambda v: _alone(_names(v), NONE))
         options["transports"] = () if transports == (NONE,) else transports
@@ -233,7 +226,7 @@ def _options(values, label) -> LaunchOptions:
             options[field] = str(values[dest])
     for dest, field in ((_MCP_HIDE_SECRET, "hide_secret"), (_MCP_LOG, "log")):
         if dest in values:
-            options[field] = check(dest, parse_boolean)
+            options[field] = check(dest, _switch)
     return LaunchOptions(**options)
 
 
@@ -277,10 +270,11 @@ def add_arguments(parser, transports: Collection[str]):
     _add(
         parser,
         _MCP,
-        action=_Boolean,
-        help="""Let agents use the application through MCP, or not (no, false,
-                off or 0), in other processes and in this one. Without it, the
-                application decides.""",
+        action=_Switch,
+        help="""Let agents use the application through MCP (--mcp), or not
+                (--no-mcp), in other processes and in this one. Without either,
+                the application decides. It keeps that value while the server
+                runs, unless --mcp-mutable names activate.""",
     )
     _add(
         parser,
@@ -319,8 +313,9 @@ def add_arguments(parser, transports: Collection[str]):
         convert=lambda v: _alone(checked_names(v, (*MUTABLE_NAMES, NONE)), NONE),
         metavar="NAME",
         help=f"""What the application may change once it runs:
-                {", ".join(MUTABLE_NAMES)} ({ACTIVATE} is --mcp, the others the
-                flag of that name), or none. Comma-separated, repeatable.
+                {", ".join(MUTABLE_NAMES)} ({ACTIVATE} is --mcp and --no-mcp,
+                the others the flag of that name), or none. Comma-separated,
+                repeatable.
                 Anything else keeps its value from start.""",
     )
     _add(
@@ -329,8 +324,8 @@ def add_arguments(parser, transports: Collection[str]):
         action=_Text,
         metavar="KEY",
         help="""Key agents in other processes must send (as a bearer token over
-                HTTP). 'auto', or no key at all, generates a random one on every
-                start.""",
+                HTTP). 'auto', or no key at all, generates a random one each time
+                the application is launched.""",
     )
     _add(
         parser,
@@ -343,14 +338,14 @@ def add_arguments(parser, transports: Collection[str]):
     _add(
         parser,
         _MCP_HIDE_SECRET,
-        action=_Boolean,
+        action=_Switch,
         help="""Do not print the MCP key in the console output (in the commands
                 that connect agents), e.g. when it is logged""",
     )
     _add(
         parser,
         _MCP_LOG,
-        action=_Boolean,
+        action=_Switch,
         help="Log what agents call, at INFO on the trame_mcp loggers",
     )
 
@@ -381,19 +376,20 @@ class _Flag(argparse.Action):
         setattr(namespace, self.dest, value)
 
 
-class _Boolean(_Flag):
-    """A boolean flag: alone it means true, else it takes true/false, yes/no,
-    on/off or 1/0."""
+class _Switch(_Flag):
+    """A boolean flag and its ``--no-`` form: ``--mcp`` turns it on, ``--no-mcp``
+    off, the last one given winning. Neither takes a value, so the word after
+    one stays a positional argument of the application."""
 
     def __init__(self, option_strings, dest, **kwargs):
-        kwargs.setdefault("metavar", "BOOL")
-        super().__init__(option_strings, dest, nargs="?", const=True, **kwargs)
+        negated = [f"--no-{s[2:]}" for s in option_strings if s.startswith("--")]
+        super().__init__([*option_strings, *negated], dest, nargs=0, **kwargs)
 
-    def __call__(self, parser, namespace, values, option_string=None):
-        try:
-            self._store(namespace, parse_boolean(values))
-        except ValueError as e:
-            parser.error(f"{option_string}: {e}")
+    def __call__(self, _parser, namespace, _values, option_string=None):
+        self._store(namespace, not option_string.startswith("--no-"))
+
+    def format_usage(self):
+        return " | ".join(self.option_strings)
 
 
 class _Text(_Flag):

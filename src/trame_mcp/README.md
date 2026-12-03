@@ -97,26 +97,38 @@ sequenceDiagram
   flags don't depend on when they are read, so they apply now: the app's
   assignments to what they set are ignored (`mcp.locked` names them). Before the
   server starts, an assignment records the app's own value.
-- **Start.** `MCP._start()` runs when the server binds its port. It applies
-  `server.cli.set_defaults()` where neither the flags nor the app's code set
-  anything, so that the app can give them anywhere before, and settles
-  `mcp.mutable`, through the same layers. From then on, only what it names
-  (`activate`, `transport`, `permission-allow`, `permission-deny`) may change,
-  whoever set it; by default, nothing. If no key was set, it generates the one
-  agents must send (`mcp.http.secret`), which never changes after.
+- **Start.** `MCP._start()` runs when the server binds its port. The first
+  time (`MCP._settle()`), it applies `server.cli.set_defaults()` where neither
+  the flags nor the app's code set anything, so that the app can give them
+  anywhere before, and settles `mcp.mutable`, through the same layers. From
+  then on, only what it names (`activate`, `transport`, `permission-allow`,
+  `permission-deny`) may change, whoever set it; by default, nothing. If no key
+  was set, it generates the one agents must send (`mcp.http.secret`), which
+  never changes after.
 - **Mounting.** Then `hooks.bind` mounts `/mcp` with `endpoint/aiohttp.py` if
   agents in other processes may ever connect in this run: access and the HTTP
   transport are on, or `mcp.mutable` lets them turn on. aiohttp freezes its
   routes when it starts, so this is the last chance. Without `server.mcp`, it
   decides from the flags and `set_defaults()`. The endpoint answers 503 while
-  access is off. wslink's other backends (`generic`, `jupyter`, `tornado`) give
-  trame no HTTP server to mount on.
+  access is off. wslink's other backends give trame no HTTP server to mount on:
+  `generic` carries no HTTP at all, `jupyter` (trame-jupyterlab-extension) runs
+  the app in the kernel while Jupyter's HTTP server is another process, and
+  `tornado` doesn't hand trame its application. There, agents in the process
+  use `server.mcp.client()`, and a host that owns an HTTP server can route
+  requests to `MCPEndpoint` itself.
 - **Ready.** Once the port is known (`port_callback`), `MCP._on_ready()` logs
-  likely exposure mistakes (`ObjectLayer.audit`), and prints how to connect if
-  access is on.
+  likely exposure mistakes (`ObjectLayer.audit`) the first time, and prints how
+  to connect if access is on.
 
-An `MCP` created after the server started runs `_start()` and `_on_ready()` from
-its constructor.
+A stop and start, as in Jupyter, runs both again, but only the parts of each
+run: the new address is announced, and what changed while the server ran
+(`enabled`, the permissions...) is kept, as the state is.
+
+An `MCP` created after the server started runs `_start()` from its constructor,
+announces access at once if it is live, and checks the exposure on the next
+turn of the loop, once the code that created it has exposed what it was
+created for. Created in an `on_server_ready` callback, the ready hook checks it
+first.
 
 **Child servers** (`server.create_child_server()`) share their root's MCP
 server. As for `State` and `Controller`, a child's `server.mcp` is an `MCP`
@@ -134,8 +146,8 @@ Two things to know first:
   request's `_meta`, and has no session. Clients of earlier revisions open with
   `initialize`, and get a session id. Both are served.
 - **The call lock.** Agent calls run one at a time: `MCPProtocol` holds a lock
-  around each, unless the tool is marked `concurrent` or `mcp.concurrent_calls`
-  is set.
+  around each tool call, resource read and prompt get, unless the tool is
+  marked `concurrent` or `mcp.concurrent_calls` is set.
 
 An agent calls a tool over HTTP:
 
@@ -150,7 +162,7 @@ sequenceDiagram
     A->>E: POST /mcp (through endpoint/aiohttp.py)
     Note over E: Origin, key,<br/>enabled and transport on, JSON body
     E->>P: handle(message)
-    Note over P: enabled, permissions,<br/>arguments against the schema
+    Note over P: enabled (every request),<br/>permissions, arguments<br/>against the schema
     P->>T: call, under the call lock,<br/>inside "with server.state"
     T-->>P: return value
     P-->>E: JSON-RPC response
@@ -162,11 +174,17 @@ sequenceDiagram
 - `MCPProtocol._execute` runs every tool call. It validates the arguments
   (`schema.py`). A parameter typed with an object class receives an object id
   from the agent, which it replaces with the object.
-- `with server.state:` flushes what the tool changed. An HTTP request never
-  triggers a flush by itself, so without it, the changes would neither reach
-  browsers nor run `@state.change` reactions.
-- A request is cancelled when its client disconnects or sends
-  `notifications/cancelled`.
+- `with server.state:` flushes what the call changed, for resources and prompts
+  too. An HTTP request never triggers a flush by itself, so without it, the
+  changes would neither reach browsers nor run `@state.change` reactions.
+- While access is off, every request is refused: over HTTP with a 503 before
+  the protocol sees it, and in the protocol with `MCPDisabledError`, whose
+  `data` is `{"reason": "disabled"}`, for every other way in.
+- A request is cancelled when its client disconnects. Clients before 2026-07-28
+  can also send `notifications/cancelled`, which reaches only the requests of
+  their session: `MCPProtocol.handle`'s `session` is the connection a request
+  came on. A 2026-07-28 request over HTTP is a scope of its own, which no
+  notification can name, as that revision cancels by closing the request.
 - `MCPClient` hands its requests to `MCPProtocol.handle()` directly, so every
   rule after the HTTP checks applies to agents inside the process too.
 
@@ -234,12 +252,20 @@ first. `more` lists what was cut, with the call that returns it.
 - Clients are never told the tool list changed (`listChanged: false`). It
   changes only when the app adds or removes a tool, or a permission changes, and
   a call to a tool no longer offered is refused with the reason.
-- Calls run one at a time by default, and each tool call flushes the state.
+- Calls run one at a time by default, and each call flushes the state.
+- `mcp.name` holds letters, digits, `_` and `-` only: agents build tool names
+  from it (`mcp__<name>__<tool>`), and the printed Codex command uses it as a
+  TOML key. The default, the trame server's name, is made to fit.
+- `mcp.http.allowed_origins` are kept and compared as browsers send origins:
+  lower-case, without a default port.
 - Replies stay under `max_response_tokens`, and what is cut says how to get it.
 - The launch flags have the last word over the app's defaults, for `mcp.mutable`
   too. Nothing is mutable by default: once the server runs, a value changes only
   if `mcp.mutable` names it, whoever set it, so a plain `python app.py` keeps
   agents off for the whole run. The key never changes once the server runs.
+  An assignment that can't apply is ignored, with a warning while the server
+  runs (likely a switch in the app's UI that does nothing), and at INFO before,
+  when a launch flag overrides the app as it should.
 - Permissions are two lists, an allow list and a deny list, and deny always
   wins. A layer replaces what lower layers say only of the permissions it names,
   unless it gives a sentinel, which acts on every permission: `none` empties the

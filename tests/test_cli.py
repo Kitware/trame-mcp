@@ -9,7 +9,6 @@ from trame_mcp import cli
 from trame_mcp.cli import (
     LaunchOptions,
     app_defaults,
-    parse_boolean,
     to_launch_options,
 )
 from trame_mcp.core import TRANSPORTS
@@ -32,14 +31,22 @@ def fails(capsys, *argv, parser=None):
     return capsys.readouterr().err
 
 
-def test_booleans():
-    for value in (True, "1", "true", "Yes", " ON "):
-        assert parse_boolean(value) is True
-    for value in (False, "0", "false", "No", "off"):
-        assert parse_boolean(value) is False
-    for value in ("", "maybe", "2", None):
-        with pytest.raises(ValueError, match="expected true/false"):
-            parse_boolean(value)
+def test_the_switches_take_booleans_only():
+    """--mcp/--no-mcp give True or False, and so does the application: a
+    string such as "no" is refused rather than read."""
+    for dest in ("mcp", "mcp_log", "mcp_hide_secret"):
+        for value in (True, False):
+            parser = new_parser()
+            parser.set_defaults(**{dest: value})
+            app_defaults(parse(parser=parser))  # accepted
+        for value in ("no", "true", 1, 0):
+            parser = new_parser()
+            parser.set_defaults(**{dest: value})
+            with pytest.raises(
+                ValueError,
+                match=rf"set_defaults\({dest}=...\): expected True or False",
+            ):
+                app_defaults(parse(parser=parser))
 
 
 def test_the_mcp_flag(capsys):
@@ -48,13 +55,28 @@ def test_the_mcp_flag(capsys):
 
     assert enabled() is None  # the application decides
     assert enabled("--mcp") is True
-    for value in ("true", "yes", "on", "1"):
-        assert enabled("--mcp", value) is True
-    for value in ("false", "no", "off", "0"):
-        assert enabled("--mcp", value) is False
-    assert enabled("--mcp=no") is False
-    assert enabled("--mcp", "--mcp-log") is True  # alone before another flag
-    assert "--mcp: expected true/false" in fails(capsys, "--mcp", "data.vti")
+    assert enabled("--no-mcp") is False
+    assert enabled("--mcp", "--no-mcp") is False  # the last one wins
+    assert enabled("--no-mcp", "--mcp") is True
+    assert enabled("--mcp", "--mcp-log") is True
+
+    # They take no value: what follows is the application's
+    args, rest = new_parser().parse_known_args(["--mcp", "data.vti"])
+    assert to_launch_options(args).enabled is True
+    assert rest == ["data.vti"]
+    args, rest = new_parser().parse_known_args(["--no-mcp", "off"])
+    assert to_launch_options(args).enabled is False
+    assert rest == ["off"]
+    assert "ignored explicit argument" in fails(capsys, "--mcp=no")
+
+
+def test_the_other_switches():
+    for flag, field in (("mcp-log", "log"), ("mcp-hide-secret", "hide_secret")):
+        assert getattr(to_launch_options(parse(f"--{flag}")), field) is True
+        assert getattr(to_launch_options(parse(f"--no-{flag}")), field) is False
+        args, rest = new_parser().parse_known_args([f"--{flag}", "data.vti"])
+        assert getattr(to_launch_options(args), field) is True
+        assert rest == ["data.vti"]
 
 
 def test_the_transport_flag(capsys):
@@ -203,8 +225,7 @@ def test_the_flags():
         "--mcp-auth-key-file",
         "/run/key",
         "--mcp-hide-secret",
-        "--mcp-log",
-        "no",
+        "--no-mcp-log",
         "--mcp-mutable",
         "activate,permission-deny",
     )
@@ -220,7 +241,8 @@ def test_the_flags():
         mutable=("activate", "permission-deny"),
     )
     help_text = new_parser().format_help()
-    assert "--no-mcp" not in help_text
+    assert "--mcp | --no-mcp" in help_text
+    assert "--mcp-log, --no-mcp-log" in help_text
     assert "--mcp-deny" not in help_text
 
 
@@ -233,7 +255,7 @@ def test_the_application_defaults(capsys):
         mcp_permission_deny="net,cloud",
         mcp_mutable=("activate",),
         mcp_auth_key="from-app",
-        mcp_log="yes",
+        mcp_log=True,
     )
     args = parse(parser=parser)
     # defaults, not the choice of the person running the application
@@ -250,7 +272,7 @@ def test_the_application_defaults(capsys):
 
     # the command line replaces them, and they no longer count as defaults
     args = parse(
-        "--mcp", "no", "--mcp-transport", "http", "--mcp-mutable", "none", parser=parser
+        "--no-mcp", "--mcp-transport", "http", "--mcp-mutable", "none", parser=parser
     )
     assert to_launch_options(args) == LaunchOptions(
         enabled=False, transports=("http",), mutable=()

@@ -146,10 +146,10 @@ class Locked(Viewport, mcp=False):
 @pytest.mark.asyncio
 async def test_reached_once_named(server):
     view = Viewport(server)
-    assert "object_get" not in server.mcp._tools  # built is not exposed
+    assert server.mcp.get_tool("object_get") is None  # built is not exposed
 
     view.mcp_expose("view")
-    assert set(OBJECT_TOOLS) <= set(server.mcp._tools)
+    assert set(OBJECT_TOOLS) <= {t.name for t in server.mcp.list_tools()}
 
     assert await ok(server, "object_list") == {
         "objects": {"view": {"type": "Viewport"}}
@@ -617,8 +617,8 @@ async def test_type_name_collision(server, caplog):
 
 
 @pytest.mark.asyncio
-async def test_type_name_collision_after_start(server, caplog):
-    server.mcp._start()
+async def test_type_name_collision_after_start(server, caplog, run_server):
+    await run_server(server)
 
     def make():
         class Latecomer(TrameComponent):
@@ -995,7 +995,8 @@ async def test_permissions(server):
         'Secret.load: permission "files" (Read files on this computer) is off; only '
         "the people running the app can turn it on."
     )
-    assert "files (Read files on this computer)" in server.mcp._agent_instructions()
+    instructions = server.mcp.client().instructions
+    assert "files (Read files on this computer)" in instructions
 
 
 # -----------------------------------------------------------------------------
@@ -1004,11 +1005,11 @@ async def test_permissions(server):
 
 
 @pytest.mark.asyncio
-async def test_state(server):
+async def test_state(server, run_server):
     state = server.state
     state.resolution = 6
     state.color = "red"
-    state.ready()
+    await run_server(server)  # flushes run once it is ready
     seen = []
 
     @state.change("resolution")
@@ -1442,15 +1443,15 @@ async def test_first_class_markers(server):
     # Built once: a second one would take the same names
     with pytest.raises(ValueError, match="for components built once"):
         Console(server)
-    assert server.mcp._tools["status"].fn.__self__ is console
+    assert server.mcp.get_tool("status").fn.__self__ is console
 
     # Unbinding removes them, so another can be built
     console._unbind_annotated_methods()
-    assert "status" not in server.mcp._tools
-    assert not server.mcp._resources
-    assert not server.mcp._prompts
+    assert server.mcp.get_tool("status") is None
+    assert not server.mcp.list_resources()
+    assert not server.mcp.list_prompts()
     second = Console(server)
-    assert server.mcp._tools["status"].fn.__self__ is second
+    assert server.mcp.get_tool("status").fn.__self__ is second
 
 
 @pytest.mark.asyncio

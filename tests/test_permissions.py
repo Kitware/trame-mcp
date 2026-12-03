@@ -159,9 +159,8 @@ async def test_a_denied_tool_is_not_offered_and_refused(mcp, permissions):
     )
 
     permissions["files"] = True
-    assert await mcp.protocol._execute(mcp.get_tool("list_files"), {"path": "/"}) == [
-        "/"
-    ]
+    called = await mcp.client().call_tool("list_files", {"path": "/"})
+    assert [item["text"] for item in called["content"]] == ["/"]
 
 
 @pytest.mark.asyncio
@@ -175,9 +174,9 @@ async def test_a_tool_needing_several_permissions(mcp, permissions):
     assert mcp.get_tool("upload").requires == ("files", "net")
     permissions["net"] = False
     assert mcp.list_tools() == []
-    with pytest.raises(PermissionDeniedError) as refused:
-        await mcp.protocol._execute(mcp.get_tool("upload"), {"path": "/"})
-    assert str(refused.value) == off("upload", ("net", "Use the network"))
+    refused = await mcp.client().call_tool("upload", {"path": "/"})
+    assert refused["isError"] is True
+    assert refused["content"][0]["text"] == off("upload", ("net", "Use the network"))
 
 
 @pytest.mark.asyncio
@@ -189,10 +188,11 @@ async def test_a_call_checks_what_its_arguments_need(mcp, permissions):
         return "ran"
 
     permissions["files"] = False
-    assert await mcp.protocol._execute(mcp.get_tool("run"), {}) == "ran"
-    with pytest.raises(PermissionDeniedError) as refused:
-        await mcp.protocol._execute(mcp.get_tool("run"), {"external": True})
-    assert str(refused.value) == off(
+    client = mcp.client()
+    assert (await client.call_tool("run"))["content"][0]["text"] == "ran"
+    refused = await client.call_tool("run", {"external": True})
+    assert refused["isError"] is True
+    assert refused["content"][0]["text"] == off(
         "run(external)", ("files", "Read files and folders")
     )
 
@@ -200,7 +200,7 @@ async def test_a_call_checks_what_its_arguments_need(mcp, permissions):
     reply = await mcp.protocol.handle(
         rpc("tools/call", {"name": "run", "arguments": {"external": True}})
     )
-    assert reply["result"]["content"][0]["text"] == str(refused.value)
+    assert reply["result"]["content"] == refused["content"]
 
 
 def test_require_names_the_refused_action(permissions):
@@ -219,14 +219,16 @@ def test_require_names_the_refused_action(permissions):
 
 
 @pytest.mark.asyncio
-async def test_a_tool_needing_an_undeclared_permission_is_never_offered(mcp, caplog):
+async def test_a_tool_needing_an_undeclared_permission_is_never_offered(
+    mcp, caplog, run_server
+):
     @mcp.tool(requires="network")
     def fetch() -> str:
         return "fetched"
 
     assert mcp.list_tools() == []
     with caplog.at_level(logging.WARNING, logger="trame_mcp"):
-        mcp._start()
+        await run_server(mcp.server)
     assert (
         "Tool fetch requires undeclared permissions ['network']; it is never offered"
         in caplog.text
@@ -275,13 +277,14 @@ def _declared_off(monkeypatch, argv):
     return mcp
 
 
-def test_the_command_line_denies_for_the_whole_run(monkeypatch):
+@pytest.mark.asyncio
+async def test_the_command_line_denies_for_the_whole_run(monkeypatch, run_server):
     mcp = _launched(monkeypatch, "--mcp-permission-deny files")
     permissions = mcp.permissions
     assert permissions.denied == permissions.locked == ("files", "scripts")
     permissions["scripts"] = True
     assert permissions.denied == ("files", "scripts")
-    mcp._start()
+    await run_server(mcp.server)
     permissions.update(files=True, scripts=True)  # a UI switch, once running
     assert permissions.denied == ("files", "scripts")
 
@@ -292,39 +295,44 @@ def test_the_command_line_denies_for_the_whole_run(monkeypatch):
     permissions["files"] = False
     permissions["scripts"] = True  # locked: nothing changes
     assert permissions.denied == ("files", "scripts")
-    mcp._start()
+    await run_server(mcp.server)
     permissions["files"] = True  # nothing is mutable: its value at start holds
     assert permissions.denied == ("files", "scripts")
 
 
-def test_the_command_line_allows_for_the_whole_run(monkeypatch):
+@pytest.mark.asyncio
+async def test_the_command_line_allows_for_the_whole_run(monkeypatch, run_server):
     mcp = _declared_off(monkeypatch, "--mcp-permission-allow files,scripts")
     permissions = mcp.permissions
     permissions.declare("net", "Use the network", allowed=False)
     assert permissions.denied == ("net",)
     assert permissions.locked == ("files", "scripts")
-    mcp._start()
+    await run_server(mcp.server)
     permissions["files"] = False  # held, and it would deny scripts
     permissions["net"] = True  # nothing is mutable
     assert permissions.denied == ("net",)
 
 
-def test_an_allowed_permission_holds_what_it_requires(monkeypatch):
+@pytest.mark.asyncio
+async def test_an_allowed_permission_holds_what_it_requires(monkeypatch, run_server):
     mcp = _launched(monkeypatch, "--mcp-permission-allow scripts")
     permissions = mcp.permissions
     assert permissions.locked == ("files", "scripts")
-    mcp._start()
+    await run_server(mcp.server)
     permissions["files"] = False  # denying files would deny scripts
     assert permissions.denied == ()
 
 
-def test_allowing_one_whose_requirement_is_denied(monkeypatch, caplog):
+@pytest.mark.asyncio
+async def test_allowing_one_whose_requirement_is_denied(
+    monkeypatch, caplog, run_server
+):
     mcp = _declared_off(monkeypatch, "--mcp-permission-allow scripts")
     permissions = mcp.permissions
     assert permissions.denied == ("files", "scripts")
     assert permissions.locked == ("scripts",)  # files is the application's
     with caplog.at_level(logging.ERROR, logger="trame_mcp"):
-        mcp._start()  # reported when the server starts
+        await run_server(mcp.server)  # reported when the server starts
     assert (
         "--mcp-permission-allow scripts: it stays denied, since it requires files, "
         "which is denied; allow them too"
@@ -339,7 +347,8 @@ def test_a_permission_declared_later_is_denied_too(monkeypatch):
     assert mcp.permissions.locked == ("net", "cloud")
 
 
-def test_deny_wins_over_allow(monkeypatch):
+@pytest.mark.asyncio
+async def test_deny_wins_over_allow(monkeypatch, run_server):
     mcp = _launched(
         monkeypatch,
         "--mcp-permission-allow files,scripts --mcp-permission-deny scripts",
@@ -347,12 +356,13 @@ def test_deny_wins_over_allow(monkeypatch):
     permissions = mcp.permissions
     assert permissions.denied == ("scripts",)
     assert permissions.locked == ("files", "scripts")
-    mcp._start()
+    await run_server(mcp.server)
     permissions["scripts"] = True  # neither list is mutable
     assert permissions.denied == ("scripts",)
 
 
-def test_a_fixed_allow_list_with_a_mutable_deny_list(monkeypatch):
+@pytest.mark.asyncio
+async def test_a_fixed_allow_list_with_a_mutable_deny_list(monkeypatch, run_server):
     """The allow list fixes what agents may use; the application switches off,
     for a while, what it wants through the deny list."""
     mcp = _launched(
@@ -363,7 +373,7 @@ def test_a_fixed_allow_list_with_a_mutable_deny_list(monkeypatch):
     permissions = mcp.permissions
     permissions.declare("net", "Use the network", allowed=False)
     assert permissions.denied == ("scripts", "net")
-    mcp._start()
+    await run_server(mcp.server)
     # net, which the code denies, isn't on the allow list: allowing it would
     # need that list to change
     assert permissions.locked == ("net",)
@@ -378,7 +388,8 @@ def test_a_fixed_allow_list_with_a_mutable_deny_list(monkeypatch):
     assert mcp.permissions._allow == {"files", "scripts"}  # as launched
 
 
-def test_a_mutable_allow_list(monkeypatch):
+@pytest.mark.asyncio
+async def test_a_mutable_allow_list(monkeypatch, run_server):
     mcp = _declared_off(
         monkeypatch,
         "--mcp-permission-allow files --mcp-permission-deny scripts "
@@ -386,7 +397,7 @@ def test_a_mutable_allow_list(monkeypatch):
     )
     permissions = mcp.permissions
     assert permissions.denied == ("scripts",)
-    mcp._start()
+    await run_server(mcp.server)
     assert permissions.locked == ("scripts",)  # the deny list holds
     permissions["files"] = False  # off the allow list: the application's value
     assert permissions.denied == ("files", "scripts")
@@ -395,13 +406,14 @@ def test_a_mutable_allow_list(monkeypatch):
     assert permissions.denied == ("scripts",)
 
 
-def test_the_layers_decide_permission_by_permission(monkeypatch):
+@pytest.mark.asyncio
+async def test_the_layers_decide_permission_by_permission(monkeypatch, run_server):
     """A layer only decides the permissions it names: the deny flag doesn't
     replace the list the application's code gives."""
     mcp = _declared_off(monkeypatch, "--mcp-permission-deny net")
     permissions = mcp.permissions
     permissions.declare("net", "Use the network")
-    mcp._start()
+    await run_server(mcp.server)
     assert permissions.denied == ("files", "scripts", "net")
 
 
@@ -418,7 +430,8 @@ def _all_declared(monkeypatch, argv):
     return mcp
 
 
-def test_deny_all_wins_over_an_allowed_name(monkeypatch):
+@pytest.mark.asyncio
+async def test_deny_all_wins_over_an_allowed_name(monkeypatch, run_server):
     """Deny always wins: files is on both lists, so it is denied, and lifting
     the denial at runtime allows it."""
     mcp = _all_declared(
@@ -428,7 +441,7 @@ def test_deny_all_wins_over_an_allowed_name(monkeypatch):
     )
     permissions = mcp.permissions
     assert permissions.denied == ("files", "scripts", "net", "save")
-    mcp._start()
+    await run_server(mcp.server)
     permissions["files"] = True  # off the deny list, and on the allow list
     permissions["net"] = True  # the application puts it on the allow list
     # save is only on the deny list: allowing it needs the allow list too
@@ -439,17 +452,19 @@ def test_deny_all_wins_over_an_allowed_name(monkeypatch):
     assert permissions.denied == ("save",)
 
 
-def test_deny_all_held(monkeypatch):
+@pytest.mark.asyncio
+async def test_deny_all_held(monkeypatch, run_server):
     mcp = _all_declared(monkeypatch, "--mcp-permission-deny all")
     permissions = mcp.permissions
     assert permissions.locked == ("files", "scripts", "net", "save")
     permissions["net"] = True  # before start, too
-    mcp._start()
+    await run_server(mcp.server)
     permissions.update(files=True, scripts=True, net=True)
     assert permissions.denied == ("files", "scripts", "net", "save")
 
 
-def test_allow_none(monkeypatch):
+@pytest.mark.asyncio
+async def test_allow_none(monkeypatch, run_server):
     # nothing on the allow list: everything is denied
     mcp = _all_declared(monkeypatch, "--mcp-permission-allow none")
     assert mcp.permissions.denied == ("files", "scripts", "net", "save")
@@ -459,7 +474,7 @@ def test_allow_none(monkeypatch):
         monkeypatch, "--mcp-permission-allow none --mcp-mutable permission-allow"
     )
     permissions = mcp.permissions
-    mcp._start()
+    await run_server(mcp.server)
     permissions.update(files=True, net=True)
     assert permissions.denied == ("scripts", "save")
     assert permissions.locked == ("save",)  # on the deny list, which is fixed
@@ -471,12 +486,13 @@ def test_allow_none(monkeypatch):
     server.cli.set_defaults(mcp_mutable="permission-deny")
     permissions = server.mcp.permissions
     permissions.declare("files", "Read files")
-    server.mcp._start()
+    await run_server(server)
     permissions["files"] = True
     assert permissions.denied == ("files",)
 
 
-def test_deny_all_as_the_applications_default(monkeypatch):
+@pytest.mark.asyncio
+async def test_deny_all_as_the_applications_default(monkeypatch, run_server):
     """set_defaults(mcp_permission_deny="all") denies what the code doesn't
     declare explicitly, and the launch flags win over both."""
     monkeypatch.setenv("TRAME_ARGS", "--mcp --mcp-permission-allow net")
@@ -486,7 +502,7 @@ def test_deny_all_as_the_applications_default(monkeypatch):
     permissions.declare("files", "Read files", allowed=True)
     permissions.declare("scripts", "Run code")
     permissions.declare("net", "Use the network")
-    server.mcp._start()
+    await run_server(server)
     assert permissions.denied == ("scripts",)
 
 
@@ -496,7 +512,8 @@ def test_none_and_all_are_reserved(permissions):
             permissions.declare(name, "Anything")
 
 
-def test_the_application_defaults(monkeypatch):
+@pytest.mark.asyncio
+async def test_the_application_defaults(monkeypatch, run_server):
     monkeypatch.setenv(
         "TRAME_ARGS",
         "--mcp --mcp-permission-allow net "
@@ -514,7 +531,7 @@ def test_the_application_defaults(monkeypatch):
     # anywhere before start: they apply then
     server.cli.set_defaults(mcp_permission_deny=["files", "cloud", "net", "disk"])
     assert permissions.denied == ()
-    mcp._start()
+    await run_server(mcp.server)
     # files is left to the defaults, and scripts requires it; the code set cloud
     # and disk, and the launch allows net
     assert permissions.denied == ("files", "scripts")
@@ -524,7 +541,9 @@ def test_the_application_defaults(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_an_unknown_name_to_deny_refuses_every_call(monkeypatch, caplog):
+async def test_an_unknown_name_to_deny_refuses_every_call(
+    monkeypatch, caplog, run_server
+):
     mcp = _launched(monkeypatch, "--mcp-permission-deny script")
 
     @mcp.tool
@@ -532,25 +551,28 @@ async def test_an_unknown_name_to_deny_refuses_every_call(monkeypatch, caplog):
         return "pong"
 
     # Until the server starts, the application may still declare it
-    assert await mcp.protocol._execute(mcp.get_tool("ping"), {}) == "pong"
+    reply = await mcp.protocol.handle(rpc("tools/call", {"name": "ping"}))
+    assert reply["result"]["content"][0]["text"] == "pong"
 
     with caplog.at_level(logging.ERROR, logger="trame_mcp"):
-        mcp._start()
+        await run_server(mcp.server)
     assert (
         "--mcp-permission-deny names script, which this application does not "
         "declare (it declares: files, scripts); every agent call is refused"
     ) in caplog.text
-    with pytest.raises(PermissionDeniedError, match="launched denying script"):
-        await mcp.protocol._execute(mcp.get_tool("ping"), {})
-    reply = await mcp.protocol.handle(rpc("tools/call", {"name": "ping"}))
-    assert reply["result"]["content"][0]["text"] == (
-        "Agent access is refused: the application was launched denying script, "
-        "which it does not declare"
-    )
+    # every request: listing what can't be called would only mislead
+    for message in (rpc("tools/call", {"name": "ping"}), rpc("tools/list")):
+        reply = await mcp.protocol.handle(message)
+        assert reply["error"]["message"] == (
+            "Agent access is refused: the application was launched denying "
+            "script, which it does not declare"
+        )
 
 
 @pytest.mark.asyncio
-async def test_an_unknown_name_to_allow_is_only_reported(monkeypatch, caplog):
+async def test_an_unknown_name_to_allow_is_only_reported(
+    monkeypatch, caplog, run_server
+):
     mcp = _launched(monkeypatch, "--mcp-permission-allow script")
 
     @mcp.tool
@@ -558,9 +580,9 @@ async def test_an_unknown_name_to_allow_is_only_reported(monkeypatch, caplog):
         return "pong"
 
     with caplog.at_level(logging.ERROR, logger="trame_mcp"):
-        mcp._start()
+        await run_server(mcp.server)
     assert (
         "--mcp-permission-allow names script, which this application does not "
         "declare (it declares: files, scripts)"
     ) in caplog.text
-    assert await mcp.protocol._execute(mcp.get_tool("ping"), {}) == "pong"
+    assert (await mcp.client().call_tool("ping"))["content"][0]["text"] == "pong"

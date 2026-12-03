@@ -3,18 +3,19 @@ same rules as agents connected over a transport, with no transport."""
 
 import asyncio
 import itertools
+import re
 
 import pytest
 from trame.app import get_server
 
-from trame_mcp import MCPClient, MCPError
+from trame_mcp import MCPClient, MCPDisabledError, MCPError
 from trame_mcp.protocol import INVALID_PARAMS, INVALID_REQUEST
 
 LAUNCH_VARIABLES = ("TRAME_ARGS",)
 
 _counter = itertools.count()
 
-DISABLED = "MCP access is currently disabled by the application"
+DISABLED = "Agent access (MCP) is off"
 
 
 def new_server():
@@ -115,33 +116,44 @@ async def test_resources_and_prompts(mcp):
 @pytest.mark.asyncio
 async def test_instructions(mcp):
     mcp.instructions = "A test app."
-    assert mcp.client().instructions == mcp._agent_instructions()
     assert mcp.client().instructions.startswith("A test app.")
 
 
 @pytest.mark.asyncio
-async def test_access_follows_enabled(mcp):
+async def test_access_follows_enabled(mcp, run_server):
     client = mcp.client()
-    mcp._start()  # running, so that --mcp-mutable activate lets it switch
+    await run_server(
+        mcp.server
+    )  # running, so that --mcp-mutable activate lets it switch
     mcp.enabled = False
-    refused = await client.call_tool("add", {"a": 1})
-    assert refused == {"content": [{"type": "text", "text": DISABLED}], "isError": True}
-    with pytest.raises(MCPError, match=DISABLED) as caught:
-        await client.read_resource("trame://info")
-    assert caught.value.code == INVALID_REQUEST
+    for request in (
+        client.call_tool("add", {"a": 1}),
+        client.list_tools(),
+        client.read_resource("trame://info"),
+        client.list_resources(),
+        client.get_prompt("walkthrough"),
+        client.list_prompts(),
+    ):
+        with pytest.raises(MCPDisabledError, match=re.escape(DISABLED)) as caught:
+            await request
+        assert isinstance(caught.value, MCPError)
+        assert caught.value.code == INVALID_REQUEST
+    with pytest.raises(MCPDisabledError):
+        client.instructions  # noqa: B018
 
     mcp.enabled = True
     assert (await client.call_tool("add", {"a": 1}))["content"][0]["text"] == "2"
 
 
 @pytest.mark.asyncio
-async def test_mcp_false_refuses_agents_in_the_process(monkeypatch):
+async def test_no_mcp_refuses_agents_in_the_process(monkeypatch):
     # trame reads TRAME_ARGS instead of sys.argv when running under pytest
-    monkeypatch.setenv("TRAME_ARGS", "--mcp false")
+    monkeypatch.setenv("TRAME_ARGS", "--no-mcp")
     mcp = new_server().mcp
     declare(mcp)
-    mcp.enabled = True  # --mcp false holds for the run
-    assert (await mcp.client().call_tool("add", {"a": 1}))["isError"] is True
+    mcp.enabled = True  # --no-mcp holds for the run
+    with pytest.raises(MCPDisabledError):
+        await mcp.client().call_tool("add", {"a": 1})
 
 
 @pytest.mark.asyncio

@@ -223,15 +223,17 @@ async def test_a_refused_permission_is_logged_as_denied(tools, lines, logging_on
 
 
 @pytest.mark.asyncio
-async def test_disabled_access_is_logged(tools, lines, logging_on):  # noqa: ARG001
-    tools._start()  # running, so that --mcp-mutable activate lets it switch
+async def test_disabled_access_is_logged(tools, lines, logging_on, run_server):  # noqa: ARG001
+    await run_server(
+        tools.server
+    )  # running, so that --mcp-mutable activate lets it switch
     tools.enabled = False
     await tools.protocol.handle(
         rpc("tools/call", {"name": "add", "arguments": {"a": 1}})
     )
     (line,) = lines
     assert "-> error" in line
-    assert line.endswith("MCP access is currently disabled by the application")
+    assert line.endswith("Agent access (MCP) is off")
 
 
 @pytest.mark.asyncio

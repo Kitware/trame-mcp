@@ -33,7 +33,9 @@ eras (see :mod:`trame_mcp.protocol`):
   later) is served statelessly. Its ``MCP-Protocol-Version``,
   ``Mcp-Method`` and ``Mcp-Name`` headers must match its body, else 400
   (``HeaderMismatch``). An unsupported version or missing metadata gets
-  400, and an unknown method 404. No session id is given or read.
+  400, and an unknown method 404. No session id is given or read, and
+  ``notifications/cancelled`` reaches none of these requests: their client
+  cancels one by closing it.
 - A client that opens with ``initialize`` is served as earlier revisions
   say: the response carries an ``Mcp-Session-Id`` that only scopes request
   ids for ``notifications/cancelled``.
@@ -62,6 +64,7 @@ from trame_server.utils.server import SECRET_PLACEHOLDER, http_scheme
 
 from trame_mcp.cli import SECRET
 from trame_mcp.protocol import (
+    DISABLED_MESSAGE,
     HEADER_MISMATCH,
     INITIALIZE,
     INVALID_REQUEST,
@@ -77,6 +80,9 @@ from trame_mcp.protocol import (
 )
 
 logger = logging.getLogger(__name__)
+
+# The ports an origin leaves out
+DEFAULT_PORTS = {"http": 80, "https": 443}
 
 __all__ = [
     "HTTP",
@@ -94,7 +100,6 @@ HTTP = "http"
 
 WILDCARD_HOSTS = ("", "0.0.0.0", "::")
 SERVER_ERROR = -32000
-DISABLED_MESSAGE = "MCP access is currently disabled by the application"
 SESSION_HEADER = "Mcp-Session-Id"
 # Seconds between checks that the client of a running request is still there
 DISCONNECT_POLL = 0.5
@@ -185,8 +190,8 @@ class HTTPTransport:
     while ``mcp.transports`` includes ``"http"``, as it does by default.
 
     Every option is a settable attribute, and ``configure()`` sets several at
-    once. ``path`` is fixed once the server has started; the other options
-    can change at any time.
+    once. ``path`` and ``secret`` are fixed once the server has started;
+    ``allowed_origins`` can change at any time.
     """
 
     def __init__(self, mcp):
@@ -195,6 +200,8 @@ class HTTPTransport:
         self._secret = None
         self._secret_generated = False
         self._allowed_origins = ()
+        # This run's: whether the server is ready, and access was announced
+        self._ready = False
         self._announced = False
 
     def configure(self, *, path=None, secret=None, allowed_origins=None):
@@ -225,7 +232,8 @@ class HTTPTransport:
         and prints it with the connection commands.
 
         ``--mcp-auth-key-file`` and ``--mcp-auth-key`` win over what the application
-        sets, and setting None or an empty value generates a key at start. Once the
+        sets. Setting ``"auto"`` gives a random key, as ``--mcp-auth-key auto``
+        does, and setting None or an empty value generates one at start. Once the
         server runs, the key can't change.
         """
         return self._secret
@@ -234,21 +242,34 @@ class HTTPTransport:
     def secret(self, value):
         if not self._mcp._app_assigns(SECRET):
             return
-        self._secret = str(value) if value else None
+        # "auto" means a random key, as it does at launch
+        self._secret = auth.resolve_secret(str(value)) if value else None
         self._secret_generated = False
 
     @property
     def allowed_origins(self):
         """Extra browser origins (``"https://host:port"``) allowed to call the
         endpoint. Loopback origins and the endpoint's own origin are always
-        allowed; requests without an ``Origin`` header are unaffected."""
+        allowed; requests without an ``Origin`` header are unaffected.
+
+        They are kept as browsers send them: lower-case, without a default
+        port (``https://Host.example:443/`` is ``https://host.example``).
+        Anything but ``scheme://host[:port]``, such as a URL with a path,
+        raises ``ValueError``, since no browser would send it."""
         return self._allowed_origins
 
     @allowed_origins.setter
     def allowed_origins(self, value):
         if isinstance(value, str):
             value = (value,)
-        self._allowed_origins = tuple(o.rstrip("/") for o in value)
+        origins = []
+        for given in value:
+            origin = _normalized_origin(given)
+            if origin is None:
+                msg = f"Not an origin (scheme://host[:port]): {given!r}"
+                raise ValueError(msg)
+            origins.append(origin)
+        self._allowed_origins = tuple(origins)
 
     @property
     def url(self):
@@ -286,14 +307,20 @@ class HTTPTransport:
         return self._mcp.enabled and self._serving
 
     def _start(self):
+        """Each start of the server: a key if there is none yet (it is kept
+        across a restart), and a new run to announce, at its address."""
         if self._secret is None:
             self._generate_secret()
+        self._ready = self._announced = False
 
     def _generate_secret(self):
         self._secret = auth.resolve_secret(auth.AUTO_SECRET)
         self._secret_generated = True
 
     def _on_ready(self):
+        if self._ready:  # this run's already, e.g. server.mcp first used then
+            return
+        self._ready = True
         if self._live:
             self._announce()
         elif not self._mcp.enabled and self._mounted:
@@ -310,8 +337,9 @@ class HTTPTransport:
             )
 
     def _announce(self):
-        """Print how to connect, the first time access is live."""
-        if self._announced or not (self._mcp._shared.ready and self._live):
+        """Print how to connect, the first time access is live in this run."""
+        live = self._ready and self._mcp.server.running and self._live
+        if self._announced or not live:
             return
         self._announced = True
         print_mcp_informations(self._mcp)
@@ -445,16 +473,16 @@ class MCPEndpoint:
         return self._server._mcp
 
     def _origin_allowed(self, origin, request):
+        normalized = _normalized_origin(origin)
+        if normalized is None:  # e.g. "null" from sandboxed frames / file://
+            return False
         mcp = self._mcp
-        if mcp is not None and origin in mcp.http.allowed_origins:
+        if mcp is not None and normalized in mcp.http.allowed_origins:
             return True
-        try:
-            parsed = urlsplit(origin)
-        except ValueError:
-            return False
-        if not parsed.hostname:  # e.g. "null" from sandboxed frames / file://
-            return False
-        return is_loopback(parsed.hostname) or parsed.netloc == request.authority
+        if is_loopback(urlsplit(normalized).hostname):
+            return True
+        # The page served next to the endpoint, as trame's own pages are checked
+        return auth.origin_allowed(origin, request.authority or "")
 
     def _check(self, request):
         origin = request.headers.get("origin")
@@ -473,7 +501,7 @@ class MCPEndpoint:
         if not mcp.enabled:
             return _error_response(503, DISABLED_MESSAGE)
         if HTTP not in mcp.transports:
-            return _error_response(503, "The application turned its HTTP transport off")
+            return _error_response(503, "The HTTP transport is off")
 
         if request.content_type != "application/json":
             return _error_response(415, "Content-Type must be application/json")
@@ -524,12 +552,9 @@ class MCPEndpoint:
         is_request = (
             isinstance(message, dict) and "method" in message and "id" in message
         )
-        session = None
         if is_request and (rejection := self._check_modern(request, message)):
             return rejection
-        if not isinstance(message, dict) or request_version(message) is None:
-            # Before 2026-07-28 only: a session scoping cancellation
-            session = request.headers.get(SESSION_HEADER.lower())
+        session = _connection(request, message)
         stream = _event_stream(request) if is_request else None
         if is_request:
             notify = stream.send if stream is not None else None
@@ -572,6 +597,42 @@ class MCPEndpoint:
     def unsupported(_request=None) -> HTTPResponse:
         # Stateless server: no SSE stream to offer (GET), no session to end (DELETE)
         return HTTPResponse(405, headers={"Allow": "POST"})
+
+
+def _normalized_origin(value):
+    """``value`` as browsers send an origin: ``scheme://host[:port]``,
+    lower-case, without the scheme's default port. None when it is not one,
+    such as ``"null"`` or a URL with a path."""
+    try:
+        parts = urlsplit(str(value).strip())
+        port = parts.port
+    except ValueError:
+        return None
+    if not (parts.scheme and parts.hostname) or parts.username or parts.password:
+        return None
+    if parts.path not in ("", "/") or parts.query or parts.fragment:
+        return None
+    host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
+    if port is not None and port != DEFAULT_PORTS.get(parts.scheme):
+        host = f"{host}:{port}"
+    return f"{parts.scheme}://{host}"
+
+
+def _connection(request, message):
+    """The connection ``message`` came on, which scopes its request ids
+    (``MCPProtocol.handle``'s ``session``): ``notifications/cancelled`` reaches
+    only the requests of its own connection.
+
+    Before 2026-07-28, that is the client's session (``Mcp-Session-Id``).
+    Since, a request is its own connection over HTTP: its client cancels it by
+    closing it, never with a notification. A request of its own scope, which
+    no notification can name, says exactly that, and so does a request without
+    a session: clients never share a scope."""
+    if isinstance(message, dict) and request_version(message) is None:
+        session = request.headers.get(SESSION_HEADER.lower())
+        if session:
+            return session
+    return object()
 
 
 def _bearer(request):

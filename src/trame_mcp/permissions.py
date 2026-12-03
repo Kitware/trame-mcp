@@ -89,7 +89,10 @@ class _Permission:
 class Permissions(Mapping):
     """The declared permissions (``mcp.permissions``), as a mapping from each
     name to whether agents are allowed it. Assign ``permissions[name] =
-    bool``, or call :meth:`update` to set several at once, at any time."""
+    bool``, or call :meth:`update` to set several at once. The launch flags
+    win over the application's values; once the server runs, only the lists
+    ``mcp.mutable`` names change (:attr:`locked`), and an assignment that
+    can't apply is ignored, with a warning."""
 
     def __init__(self):
         self._declared: dict[str, _Permission] = {}
@@ -199,7 +202,10 @@ class Permissions(Mapping):
             )
             raise ValueError(msg)
         if held:
-            logger.info(
+            # As for mcp.enabled: a warning while it runs, when it likely is a
+            # switch in the app's UI that does nothing
+            log = logger.warning if self._started else logger.info
+            log(
                 "Not changing %s: %s",
                 ", ".join(sorted(held)),
                 "it can't change while the server runs (mcp.mutable)"

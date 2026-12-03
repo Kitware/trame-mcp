@@ -9,7 +9,7 @@ from typing import Annotated, Literal
 import pytest
 from trame.app import get_server
 
-from trame_mcp import Image, MCPDisabledError, ToolError, __version__
+from trame_mcp import Image, MCPDisabledError, MCPError, ToolError, __version__
 from trame_mcp.protocol import (
     INTERNAL_ERROR,
     INVALID_PARAMS,
@@ -566,10 +566,10 @@ async def test_a_bound_method_is_a_tool(mcp):
 
 
 @pytest.mark.asyncio
-async def test_the_object_tools_are_served_like_any_tool(mcp):
+async def test_the_object_tools_are_served_like_any_tool(mcp, run_server):
     state = mcp.server.state
     state.resolution = 6
-    state.ready()  # what starting the server does: flushes run from now on
+    await run_server(mcp.server)  # flushes run once it is ready
     state.mcp_expose("resolution", type=int, schema={"minimum": 3})
     seen = []
 
@@ -727,33 +727,48 @@ async def test_prompts(protocol, mcp):
 
 
 @pytest.mark.asyncio
-async def test_disabled_blocks_tools_resources_and_prompts(protocol, mcp):
-    mcp._start()  # running, so that --mcp-mutable activate lets it switch
+async def test_disabled_refuses_every_request(protocol, mcp, run_server):
+    await run_server(
+        mcp.server
+    )  # running, so that --mcp-mutable activate lets it switch
     mcp.enabled = False
+    refused = {
+        "code": INVALID_REQUEST,
+        "message": "Agent access (MCP) is off",
+        "data": {"reason": "disabled"},
+    }
 
+    for message in (
+        rpc("tools/call", {"name": "add", "arguments": {"a": 1}}),
+        rpc("tools/list"),
+        rpc("resources/read", {"uri": "trame://info"}),
+        rpc("resources/list"),
+        rpc("prompts/get", {"name": "walkthrough"}),
+        rpc("prompts/list"),
+        rpc("initialize", {"protocolVersion": LEGACY_VERSIONS[0]}),
+        rpc("ping"),
+        modern("server/discover"),
+        modern("tools/list"),
+        rpc("no/such/method"),
+    ):
+        response = await protocol.handle(message)
+        assert response["error"] == refused, message["method"]
+    # notifications still reach the protocol
+    assert await protocol.handle(cancel_notification(1)) is None
+
+    mcp.enabled = True
     response = await protocol.handle(
         rpc("tools/call", {"name": "add", "arguments": {"a": 1}})
     )
-    assert response["result"] == {
-        "content": [
-            {
-                "type": "text",
-                "text": "MCP access is currently disabled by the application",
-            }
-        ],
-        "isError": True,
-    }
-    with pytest.raises(MCPDisabledError):
-        await protocol._execute(mcp.get_tool("add"), {"a": 1})
+    assert text_of(response) == "2"
 
-    response = await protocol.handle(rpc("resources/read", {"uri": "trame://info"}))
-    assert response["error"]["code"] == INVALID_REQUEST
-    assert "disabled" in response["error"]["message"]
-    response = await protocol.handle(rpc("prompts/get", {"name": "walkthrough"}))
-    assert "disabled" in response["error"]["message"]
 
-    mcp.enabled = True
-    assert await protocol._execute(mcp.get_tool("add"), {"a": 1}) == 2
+def test_the_disabled_error():
+    error = MCPDisabledError()
+    assert isinstance(error, MCPError)
+    assert isinstance(error, PermissionError)
+    assert (error.code, error.data) == (INVALID_REQUEST, {"reason": "disabled"})
+    assert str(error) == "Agent access (MCP) is off"
 
 
 # -----------------------------------------------------------------------------
@@ -803,10 +818,10 @@ async def test_concurrent_calls_overlap(mcp):
 
 
 @pytest.mark.asyncio
-async def test_tool_state_changes_are_flushed(mcp):
+async def test_tool_state_changes_are_flushed(mcp, run_server):
     state = mcp.server.state
     state.resolution = 6
-    state.ready()  # what starting the server does: flushes run from now on
+    await run_server(mcp.server)  # flushes run once it is ready
     seen = []
 
     @state.change("resolution")
@@ -829,6 +844,80 @@ async def test_tool_state_changes_are_flushed(mcp):
 
     await call_tool(mcp, "set_later", resolution=18)
     assert seen == [12, 18]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["resource", "prompt"])
+async def test_resources_and_prompts_wait_for_the_running_call(mcp, kind):
+    """A read never sees a tool call's change half applied."""
+    state = mcp.server.state
+    state.phase = "before"
+    release = asyncio.Event()
+
+    @mcp.tool
+    async def change_in_two_steps() -> str:
+        state.phase = "half"
+        await release.wait()
+        state.phase = "done"
+        return "changed"
+
+    @mcp.resource("trame://phase")
+    async def phase_resource() -> str:
+        await asyncio.sleep(0)
+        return state.phase
+
+    @mcp.prompt
+    async def phase_prompt() -> str:
+        await asyncio.sleep(0)
+        return f"The phase is {state.phase}"
+
+    changing = asyncio.ensure_future(call_tool(mcp, "change_in_two_steps", rpc_id=1))
+    await asyncio.sleep(0.01)
+    if kind == "resource":
+        message = rpc("resources/read", {"uri": "trame://phase"}, rpc_id=2)
+    else:
+        message = rpc("prompts/get", {"name": "phase_prompt"}, rpc_id=2)
+    reading = asyncio.ensure_future(mcp.protocol.handle(message))
+    await asyncio.sleep(0.01)
+    assert not reading.done()  # waiting for the call lock
+
+    release.set()
+    await asyncio.wait_for(changing, 1)
+    result = (await asyncio.wait_for(reading, 1))["result"]
+    if kind == "resource":
+        assert result["contents"][0]["text"] == "done"
+    else:
+        assert result["messages"][0]["content"]["text"] == "The phase is done"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["resource", "prompt"])
+async def test_resource_and_prompt_state_changes_are_flushed(mcp, kind, run_server):
+    state = mcp.server.state
+    state.visits = 0
+    await run_server(mcp.server)  # flushes run once it is ready
+    seen = []
+
+    @state.change("visits")
+    def on_visits(visits, **_):
+        seen.append(visits)
+
+    @mcp.resource("trame://visits")
+    def visits_resource() -> str:
+        state.visits += 1  # no `with state:`
+        return str(state.visits)
+
+    @mcp.prompt
+    def visits_prompt() -> str:
+        state.visits += 1
+        return "Count the visits"
+
+    if kind == "resource":
+        message = rpc("resources/read", {"uri": "trame://visits"})
+    else:
+        message = rpc("prompts/get", {"name": "visits_prompt"})
+    assert "result" in await mcp.protocol.handle(message)
+    assert seen == [1]
 
 
 @pytest.mark.asyncio
@@ -885,10 +974,10 @@ def test_bound_methods_carry_concurrent(mcp):
 
 
 @pytest.mark.asyncio
-async def test_cancelled_tool_call_stops_releases_the_lock_and_flushes(mcp):
+async def test_cancelled_tool_call_stops_releases_the_lock_and_flushes(mcp, run_server):
     state = mcp.server.state
     state.progress = 0
-    state.ready()
+    await run_server(mcp.server)  # flushes run once it is ready
     seen, log = [], []
 
     @state.change("progress")

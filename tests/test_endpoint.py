@@ -15,6 +15,8 @@ import pytest_asyncio
 from trame.app import get_server
 from trame_common.decorators import mcp as mcp_decorators
 from trame_common.obj.component import TrameComponent
+from trame_server.client import WsLinkSession
+from trame_server.protocol import CoreServer
 
 from trame_mcp.core import endpoint_mounted
 from trame_mcp.endpoint import (
@@ -36,7 +38,7 @@ from trame_mcp.protocol import (
 )
 
 LAUNCH_VARIABLES = ("TRAME_ARGS",)
-DISABLED = "MCP access is currently disabled by the application"
+DISABLED = "Agent access (MCP) is off"
 SECRET = "s3cret"
 
 _counter = itertools.count()
@@ -243,11 +245,13 @@ def test_get_and_delete_are_not_supported():
 
 
 @pytest.mark.asyncio
-async def test_the_checks_run_in_order(handler, mcp):
+async def test_the_checks_run_in_order(handler, mcp, run_server):
     evil = {"Origin": "https://evil.example"}
 
     # 1. Origin, before anything else
-    mcp._start()  # running, so that --mcp-mutable activate lets it switch
+    await run_server(
+        mcp.server
+    )  # running, so that --mcp-mutable activate lets it switch
     mcp.enabled = False
     response = await handler.post(
         request(headers=evil, authorization=None, content_type="text/plain")
@@ -304,6 +308,42 @@ async def test_origins(handler, mcp):
 
     assert await from_page("https://app.example:8443") == 200
     assert await from_page("https://app.example:9999") == 403
+
+    async def from_host(origin, authority):
+        response = await handler.post(
+            request(headers={"Origin": origin}, authority=authority)
+        )
+        return response.status
+
+    assert await from_host("https://app.example:8443", "App.Example:8443") == 200
+
+
+@pytest.mark.asyncio
+async def test_allowed_origins_compare_as_browsers_send_them(handler, mcp):
+    async def status(origin):
+        response = await handler.post(request(headers={"Origin": origin}))
+        return response.status
+
+    mcp.http.allowed_origins = [
+        "https://MyHost.example:443/",
+        "HTTP://Other.example:8080",
+        "vscode-webview://Panel",
+    ]
+    assert mcp.http.allowed_origins == (
+        "https://myhost.example",
+        "http://other.example:8080",
+        "vscode-webview://panel",
+    )
+    assert await status("https://myhost.example") == 200
+    assert await status("https://MyHost.example") == 200
+    assert await status("http://other.example:8080") == 200
+    assert await status("vscode-webview://panel") == 200
+    assert await status("http://other.example") == 403
+
+    for wrong in ("https://myhost.example/app", "null", "myhost.example", "https://"):
+        with pytest.raises(ValueError, match="Not an origin"):
+            mcp.http.allowed_origins = [wrong]
+    assert mcp.http.allowed_origins[0] == "https://myhost.example"  # unchanged
 
 
 @pytest.mark.asyncio
@@ -400,6 +440,50 @@ async def test_a_session_scopes_cancellation(handler, mcp):
     response = await asyncio.wait_for(posting, 1)
     assert response.status == 200
     assert response.body["error"]["code"] == REQUEST_CANCELLED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revision", ["2026-07-28", "without a session"])
+async def test_clients_without_a_session_never_cancel_each_others_calls(
+    handler, mcp, revision
+):
+    """Two agents use the same request id. Without a session, a notification
+    reaches no request (2026-07-28 clients cancel by closing it), so neither
+    can cancel the other's call."""
+    release = asyncio.Event()
+    started = []
+
+    @mcp.tool(concurrent=True)
+    async def long_job(who: str) -> str:
+        started.append(who)
+        await release.wait()
+        return who
+
+    def call(who):
+        params = {"name": "long_job", "arguments": {"who": who}}
+        if revision == "2026-07-28":
+            message = modern("tools/call", params, rpc_id=1)
+            return handler.post(request(message, headers=mirrored(message)))
+        return handler.post(request(rpc("tools/call", params, rpc_id=1)))
+
+    first = asyncio.ensure_future(call("a"))
+    second = asyncio.ensure_future(call("b"))
+    while len(started) < 2:
+        await asyncio.sleep(0.005)
+
+    cancel = {
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": {"requestId": 1},
+    }
+    assert (await handler.post(request(cancel))).status == 202
+    await asyncio.sleep(0.01)
+    assert not first.done()
+    assert not second.done()
+
+    release.set()
+    responses = await asyncio.wait_for(asyncio.gather(first, second), 1)
+    assert [r.body["result"]["content"][0]["text"] for r in responses] == ["a", "b"]
 
 
 def test_aiohttp_routes():
@@ -511,6 +595,54 @@ async def running_server():
     await start(server)
     yield server, mcp
     await server.stop()
+
+
+@pytest.mark.asyncio
+async def test_an_agent_change_reaches_the_browser(running_server):
+    """What an agent changes is pushed to the pages connected to the app, as a
+    user's change is, without anything else flushing the state: through the
+    state object, or the app's own tool, which assigns without `with state:`."""
+    server, mcp = running_server
+
+    @mcp.tool
+    def set_resolution(resolution: int) -> int:
+        server.state.resolution = resolution
+        return resolution
+
+    async def pushed_soon(change):
+        for _ in range(100):
+            if change in pushed:
+                return True
+            await asyncio.sleep(0.01)
+        return False
+
+    async with (
+        aiohttp.ClientSession() as http,
+        http.ws_connect(f"ws://localhost:{server.port}/ws") as ws,
+    ):
+        browser = WsLinkSession(ws)
+        pushed = []
+        browser.register_subscription("trame.state.topic", pushed.append)
+        listening = asyncio.ensure_future(browser.listen())
+        try:
+            await (await browser.auth(secret=CoreServer.authentication_token))
+
+            update = {"target": "state", "values": {"resolution": 24}}
+            message = rpc("tools/call", {"name": "object_update", "arguments": update})
+            status, body = await post(http, server, message)
+            assert (status, body["result"].get("isError")) == (200, None)
+            assert await pushed_soon({"resolution": 24})
+
+            arguments = {"resolution": 32}
+            message = rpc(
+                "tools/call", {"name": "set_resolution", "arguments": arguments}
+            )
+            status, body = await post(http, server, message)
+            assert (status, body["result"].get("isError")) == (200, None)
+            assert await pushed_soon({"resolution": 32})
+        finally:
+            await browser.close()
+            await listening
 
 
 @pytest.mark.asyncio
@@ -959,6 +1091,91 @@ async def test_off_until_enabled_then_announced(monkeypatch, capsys, caplog):
 
 
 @pytest.mark.asyncio
+async def test_a_restart_keeps_what_changed_and_announces_again(monkeypatch, capsys):
+    """Stopped and started again, as in Jupyter, the server keeps what the
+    application changed while it ran, as it keeps the state, and announces
+    agent access at its new address."""
+    monkeypatch.setenv(
+        "TRAME_ARGS", "--mcp-mutable activate,permission-allow,permission-deny"
+    )
+    server = new_server()
+    mcp = server.mcp
+    mcp.permissions.declare("files", "Read files", allowed=False)
+
+    @mcp.tool(requires="files")
+    def read_file() -> str:
+        return "content"
+
+    await start(server)
+    try:
+        assert "MCP server available" not in capsys.readouterr().out
+        mcp.enabled = True
+        mcp.permissions["files"] = True
+        assert capsys.readouterr().out.count("MCP server available") == 1
+        key = mcp.http.secret
+    finally:
+        await server.stop()
+
+    await start(server)
+    try:
+        assert mcp.enabled is True
+        assert mcp.permissions["files"] is True
+        assert mcp.http.secret == key
+        out = capsys.readouterr().out
+        assert out.count("MCP server available") == 1
+        assert f"MCP server available at {mcp.http.url}" in out
+        assert str(server.port) in mcp.http.url
+        async with aiohttp.ClientSession() as session:
+            message = rpc("tools/call", {"name": "read_file"})
+            status, body = await post(session, server, message)
+            assert status == 200
+            assert body["result"]["content"][0]["text"] == "content"
+    finally:
+        await server.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("when", ["on_server_ready", "later"])
+async def test_server_mcp_first_used_once_the_server_runs(monkeypatch, caplog, when):
+    """An application that builds its agent access as the server gets ready,
+    or later: what it exposes is checked once it is exposed, and each message
+    is logged once."""
+    monkeypatch.setenv("TRAME_ARGS", "--mcp-mutable activate")  # mounted, off
+
+    class ReadyViewer(TrameComponent):
+        @mcp_decorators.method(requires="undeclared")
+        def reset_camera(self) -> str:
+            """Reset the camera."""
+            return "reset"
+
+    server = new_server()
+    built = []
+
+    def expose(**_):
+        viewer = ReadyViewer(server)
+        viewer.mcp_expose("viewer")  # creates server.mcp
+        built.append(viewer)
+
+    if when == "on_server_ready":
+        server.controller.on_server_ready.add(expose)
+    with caplog.at_level(logging.INFO, logger="trame_mcp"):
+        await start(server)
+        if when == "later":
+            expose()
+            await asyncio.sleep(0)
+    try:
+        messages = [r.getMessage() for r in caplog.records]
+        warned = [m for m in messages if "undeclared" in m]
+        assert len(warned) == 1
+        # (the type's name is qualified in the second run: the first's is taken)
+        assert "ReadyViewer.reset_camera requires undeclared permissions" in warned[0]
+        off = [m for m in messages if "agent access is off" in m]
+        assert len(off) == 1
+    finally:
+        await server.stop()
+
+
+@pytest.mark.asyncio
 async def test_enabled_before_start_is_announced_when_ready(capsys):
     server = new_server()
     mcp = server.mcp
@@ -1018,8 +1235,8 @@ async def test_the_banner_hints_at_the_default_websocket_key(
 
 
 @pytest.mark.asyncio
-async def test_mcp_false_serves_no_endpoint(monkeypatch, capsys):
-    monkeypatch.setenv("TRAME_ARGS", "--mcp false")
+async def test_no_mcp_serves_no_endpoint(monkeypatch, capsys):
+    monkeypatch.setenv("TRAME_ARGS", "--no-mcp")
     server = new_server()
     mcp = server.mcp
     mcp.enabled = True
@@ -1044,8 +1261,8 @@ async def test_mcp_false_serves_no_endpoint(monkeypatch, capsys):
 
 
 @pytest.mark.asyncio
-async def test_mcp_false_without_server_mcp(monkeypatch):
-    monkeypatch.setenv("TRAME_ARGS", "--mcp false")
+async def test_no_mcp_without_server_mcp(monkeypatch):
+    monkeypatch.setenv("TRAME_ARGS", "--no-mcp")
     server = new_server()
     await start(server)
     try:
@@ -1085,9 +1302,7 @@ async def test_the_http_transport_switched_at_runtime(monkeypatch, capsys, caplo
         async with aiohttp.ClientSession() as session:
             status, body = await post(session, server)
             assert status == 503
-            assert body["error"]["message"] == (
-                "The application turned its HTTP transport off"
-            )
+            assert body["error"]["message"] == ("The HTTP transport is off")
 
             mcp.transports = ["http"]
             assert f"MCP server available at {mcp.http.url}" in capsys.readouterr().out

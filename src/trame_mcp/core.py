@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
 import re
@@ -17,7 +18,7 @@ from trame_mcp.client import MCPClient
 from trame_mcp.endpoint import HTTP, HTTPTransport
 from trame_mcp.objects import OBJECT_TOOLS, ObjectLayer
 from trame_mcp.permissions import Permissions
-from trame_mcp.protocol import READ_ONLY_HINT, MCPProtocol
+from trame_mcp.protocol import READ_ONLY_HINT, MCPDisabledError, MCPProtocol
 from trame_mcp.schema import (
     check_progress,
     docstring,
@@ -40,6 +41,11 @@ DEFAULT_TRANSPORTS = (HTTP,)
 MAX_FULL_TOOL_NAME = 64
 # What the MCP spec allows in a tool name
 TOOL_NAME = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+# What a server name may hold: what agents allow in the tool names they build
+# from it (mcp__<server>__<tool>), and a bare key in TOML (Codex's config)
+SERVER_NAME = re.compile(r"^[A-Za-z0-9_-]+$")
+_NOT_IN_SERVER_NAME = re.compile(r"[^A-Za-z0-9_-]")
+DEFAULT_NAME = "trame"
 
 LIVE_APP_INSTRUCTIONS = (
     "A live trame app, shared with its users: they see your changes at once."
@@ -115,10 +121,6 @@ def _read_secret(options):
     return secret
 
 
-class MCPDisabledError(PermissionError):
-    """Raised for a call made while ``mcp.enabled`` is False."""
-
-
 @dataclass
 class ToolEntry:
     name: str
@@ -155,6 +157,11 @@ def _tool_annotations(read_only, annotations):
     return result or None
 
 
+def _server_name(name):
+    """A trame server's name as an MCP name (:data:`SERVER_NAME`)."""
+    return _NOT_IN_SERVER_NAME.sub("_", str(name or "")) or DEFAULT_NAME
+
+
 def _check_transports(names):
     unknown = [n for n in names if n not in TRANSPORTS]
     if unknown:
@@ -189,8 +196,10 @@ class _MCPShared:
     mutable_in_code: tuple[str, ...] | None = None
     mutable: tuple[str, ...] = ()
     hide_secret: bool = False  # --mcp-hide-secret
-    started: bool = False  # the server bound its port
-    ready: bool = False  # the server is ready
+    # Once the server first bound its port, then was first ready. A restart
+    # keeps both, as it keeps the state
+    started: bool = False
+    ready: bool = False
 
 
 class MCP:
@@ -216,9 +225,9 @@ class MCP:
     Every option is a settable attribute, and ``configure()`` sets several at
     once. What the application sets is a default: the launch flags (``--mcp``,
     ``--mcp-transport``, ``--mcp-auth-key``, ``--mcp-permission-allow``, ...)
-    win over it, and hold for the whole run,
-    except what ``--mcp-mutable`` names, which the application may change once
-    the server runs (:attr:`locked`). See :mod:`trame_mcp.cli`.
+    win over it. Once the server runs, a value changes only if :attr:`mutable`
+    names it, whoever set it (:attr:`locked`); an assignment that can't apply is
+    ignored, with a warning. See :mod:`trame_mcp.cli`.
     """
 
     def __init__(self, server, internal=None):
@@ -241,16 +250,25 @@ class MCP:
         if self._server in _bound_servers:  # created once the server was already up
             self._start()
             if self._server.running:
-                self._on_ready()
+                self._ready_once_created()
 
     # -------------------------------------------------------------------------
     # Life cycle (driven by the trame server)
     # -------------------------------------------------------------------------
 
     def _start(self):
-        """Called when the server binds its port. The application's defaults from
-        ``server.cli.set_defaults()`` apply then, and from then on, the
-        application may change only what :attr:`mutable` names."""
+        """Called when the server binds its port, on every start. The first one
+        settles what agents get (:meth:`_settle`); each one serves its run. A
+        stop and start keeps what changed while the server ran, as it keeps the
+        state."""
+        if not self._shared.started:
+            self._settle()
+        self._http._start()
+
+    def _settle(self):
+        """The first start: the application's defaults from
+        ``server.cli.set_defaults()`` apply, and from then on, the application
+        may change only what :attr:`mutable` names."""
         defaults = self._app_defaults()
         self._shared.started = True
         self._permissions._start(defaults, self._shared.mutable)
@@ -264,7 +282,6 @@ class MCP:
                     unknown,
                 )
             self._check_length(entry.name, warn=True)
-        self._http._start()
 
     def _may_serve_http(self):
         """Whether agents in other processes may ever connect in this run: access
@@ -273,9 +290,26 @@ class MCP:
         return _may_serve_http(shared.enabled, shared.transports, shared.mutable)
 
     def _on_ready(self):
-        self._shared.ready = True
-        self._objects.audit()
+        """Called once the server is ready, on every start. The first time,
+        likely exposure mistakes are logged; each run, agent access is
+        announced."""
+        if not self._shared.ready:
+            self._shared.ready = True
+            self._objects.audit()
         self._http._on_ready()
+
+    def _ready_once_created(self):
+        """``server.mcp`` is first used while the server runs: agent access is
+        announced at once, and the exposure checked once the code that created
+        it is done, since it was created to expose something. Created in an
+        ``on_server_ready`` callback, the server being ready checks it first."""
+        self._http._on_ready()
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:  # no loop to wait on: check it now
+            self._on_ready()
+        else:
+            loop.call_soon(self._on_ready)
 
     # -------------------------------------------------------------------------
     # Launch options
@@ -365,7 +399,10 @@ class MCP:
             shared.assigned.add(name)
             return not unchanged
         if not unchanged:
-            logger.info("Ignoring the application's change to %s: %s", what, reason)
+            # While it runs, likely a switch in the app's UI that does nothing;
+            # before, the launch flags overriding the app, as they should
+            log = logger.warning if shared.started else logger.info
+            log("Ignoring the application's change to %s: %s", what, reason)
         return False
 
     # -------------------------------------------------------------------------
@@ -412,24 +449,36 @@ class MCP:
 
     @property
     def name(self):
-        """The name reported to clients and used in the connection commands
-        (default: the trame server's name)."""
-        return self._shared.name or self._server.name
+        """The name reported to clients and used in the connection commands.
+        Agents build the names of the tools from it (``mcp__<name>__<tool>``),
+        so it holds letters, digits, ``_`` and ``-`` only: setting anything
+        else raises ``ValueError``. By default, it is the trame server's name,
+        with any other character replaced by ``_``; setting None or an empty
+        value goes back to it."""
+        return self._shared.name or _server_name(self._server.name)
 
     @name.setter
     def name(self, value):
-        self._shared.name = value
+        if value and not SERVER_NAME.match(str(value)):
+            msg = (
+                f"MCP name {value!r} may only hold letters, digits, '_' and '-': "
+                "agents build tool names from it"
+            )
+            raise ValueError(msg)
+        self._shared.name = str(value) if value else None
 
     @property
     def enabled(self):
         """Whether agents can use what the application declares (default False).
 
         This is the one switch for agent access, whichever way agents connect.
-        While it is False, every call is refused and the HTTP endpoint answers
-        503. ``--mcp`` sets it for the whole run; with
-        ``--mcp-mutable activate``, the application may change it once the
-        server runs (``"activate"`` leaves :attr:`locked`). Without them, it is
-        the application's choice at any time.
+        While it is False, every request is refused (:class:`MCPDisabledError`)
+        and the HTTP endpoint answers 503.
+
+        Before the server starts, the application sets it, unless ``--mcp`` or
+        ``--no-mcp`` does. Once the server runs, it changes only if
+        :attr:`mutable` names ``activate``, whoever set it (:attr:`locked`);
+        otherwise an assignment is ignored, with a warning.
         """
         return self._shared.enabled
 
@@ -492,9 +541,11 @@ class MCP:
         of transport names, empty when only agents inside the process may connect.
 
         While ``"http"`` is left out, the HTTP endpoint answers 503.
-        ``--mcp-transport`` sets it for the whole run;
-        with ``--mcp-mutable transport``, the application may change it once the
-        server runs. Without them, it is the application's choice at any time.
+
+        Before the server starts, the application sets it, unless
+        ``--mcp-transport`` does. Once the server runs, it changes only if
+        :attr:`mutable` names ``transport``, whoever set it (:attr:`locked`);
+        otherwise an assignment is ignored, with a warning.
         """
         return self._shared.transports
 
@@ -525,8 +576,9 @@ class MCP:
         """The permissions: capabilities that the people running the application can
         allow or withhold. ``declare()`` each one, then name the permissions that
         a tool, method, property or constructor needs with ``requires=``.
-        ``--mcp-permission-allow`` and ``--mcp-permission-deny`` set them for the
-        whole run, unless ``--mcp-mutable`` names them (``permissions.locked``)."""
+        ``--mcp-permission-allow`` and ``--mcp-permission-deny`` win over the
+        application's values. Once the server runs, the lists change only if
+        :attr:`mutable` names them (``permissions.locked``)."""
         return self._permissions
 
     @property
@@ -596,8 +648,7 @@ class MCP:
 
     def _check_enabled(self):
         if not self._shared.enabled:
-            msg = "MCP access is currently disabled by the application"
-            raise MCPDisabledError(msg)
+            raise MCPDisabledError
         self._permissions._check_launch()
 
     # -------------------------------------------------------------------------

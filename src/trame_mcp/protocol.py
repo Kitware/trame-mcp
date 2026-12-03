@@ -27,7 +27,7 @@ from trame_mcp.schema import ToolError, ValidationError, bind_arguments
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["MCPProtocol"]
+__all__ = ["MCPDisabledError", "MCPError", "MCPProtocol"]
 
 # 2026-07-28 and later: every request names its version and the client's
 # capabilities in _meta, and there is no handshake
@@ -82,6 +82,13 @@ CACHEABLE = frozenset(
     )
 )
 
+# The requests the call log records, with the parameter naming what is called
+_LOGGED = {
+    TOOLS_CALL: (call_log.TOOL, "name"),
+    RESOURCES_READ: (call_log.RESOURCE, "uri"),
+    PROMPTS_GET: (call_log.PROMPT, "name"),
+}
+
 # JSON-RPC error codes
 PARSE_ERROR = -32700
 INVALID_REQUEST = -32600
@@ -94,6 +101,33 @@ UNSUPPORTED_VERSION = -32022
 # The reply to a request the client cancelled (LSP's code; MCP defines none).
 # The client ignores it, but an HTTP POST has to end with something.
 REQUEST_CANCELLED = -32800
+
+
+DISABLED_MESSAGE = "Agent access (MCP) is off"
+#: The ``data["reason"]`` of the error refusing a request while access is off
+DISABLED_REASON = "disabled"
+
+
+class MCPError(Exception):
+    """A JSON-RPC error: a request the server cannot serve at all, such as a call
+    to an unknown tool. It carries the error's ``code``, ``message`` and
+    ``data``. :class:`~trame_mcp.client.MCPClient` raises it; a tool that fails
+    still returns a result, with ``isError`` set."""
+
+    def __init__(self, code, message, data=None):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.data = data
+
+
+class MCPDisabledError(MCPError, PermissionError):
+    """Raised for every request made while ``mcp.enabled`` is False, by the
+    server, and by an in-process client: its ``data`` is
+    ``{"reason": "disabled"}``, which tells the client why."""
+
+    def __init__(self, message=DISABLED_MESSAGE):
+        super().__init__(INVALID_REQUEST, message, {"reason": DISABLED_REASON})
 
 
 class _InvalidParams(ValueError):
@@ -115,6 +149,15 @@ def _error(rpc_id, code, message, data=None):
     if data is not None:
         error["data"] = data
     return {"jsonrpc": JSONRPC_VERSION, "id": rpc_id, "error": error}
+
+
+def _refusal(rpc_id, error):
+    """The error answering a request refused with ``error``: an
+    :class:`MCPError` as it says, else (a ``PermissionError``) an invalid
+    request."""
+    if isinstance(error, MCPError):
+        return _error(rpc_id, error.code, error.message, error.data)
+    return _error(rpc_id, INVALID_REQUEST, str(error))
 
 
 def _result(rpc_id, payload):
@@ -233,11 +276,14 @@ class MCPProtocol:
         """Handle one JSON-RPC message. Returns a response dict, or None for
         notifications and responses, which expect no reply.
 
-        ``session`` scopes request ids, so that ``notifications/cancelled`` only
-        reaches the requests of the client that sent it. The HTTP endpoint passes
-        the ``Mcp-Session-Id`` header of clients older than 2026-07-28, and an
-        in-process client passes itself. A request the client cancels is answered
-        with a ``REQUEST_CANCELLED`` error, which the client ignores.
+        ``session`` is the connection the message came on, any hashable value:
+        it scopes request ids, so that ``notifications/cancelled`` only reaches
+        the requests of the connection that sent it. None is one connection, as
+        stdio has. The HTTP endpoint passes the ``Mcp-Session-Id`` header of
+        clients older than 2026-07-28, and a scope of their own to the others'
+        requests, which only closing them cancels. An in-process client passes
+        itself. A request the client cancels is answered with a
+        ``REQUEST_CANCELLED`` error, which the client ignores.
 
         ``notify``, an async callable, sends the client a notification about this
         request before the response; the transport passes one when it can send
@@ -273,6 +319,13 @@ class MCPProtocol:
                     )
             return None
 
+        # While agent access is off, every request is refused, whatever its
+        # transport: over HTTP, the endpoint answers 503 first
+        try:
+            self._check_access(method, message.get("params"))
+        except PermissionError as e:
+            return _refusal(rpc_id, e)
+
         modern = request_version(message) is not None
         if modern:
             rejection = check_request(message)
@@ -297,7 +350,7 @@ class MCPProtocol:
         except _InvalidParams as e:
             return _error(rpc_id, INVALID_PARAMS, str(e))
         except PermissionError as e:
-            return _error(rpc_id, INVALID_REQUEST, str(e))
+            return _refusal(rpc_id, e)
         except Exception as e:
             logger.exception("Internal error handling %s", method)
             return _error(rpc_id, INTERNAL_ERROR, f"{type(e).__name__}: {e}")
@@ -308,6 +361,23 @@ class MCPProtocol:
         if modern:
             payload = self._complete(method, payload)
         return _result(rpc_id, payload)
+
+    def _check_access(self, method, params):
+        """Refuse the request while agent access is off (``mcp.enabled``), or the
+        launch flags refuse every call. A refused call is logged, as the calls
+        are."""
+        try:
+            self._mcp._check_enabled()
+        except PermissionError:
+            logged = _LOGGED.get(method)
+            if logged is None:
+                raise
+            params = params if isinstance(params, dict) else {}
+            item_type, key = logged
+            with call_log.logged(
+                item_type, str(params.get(key)), params.get("arguments")
+            ):
+                raise
 
     def _handler(self, method, modern):
         handlers = self._modern_handlers if modern else self._legacy_handlers
@@ -452,13 +522,12 @@ class MCPProtocol:
         return to_tool_result(value, structured=self._mcp.structured_content)
 
     async def _execute(self, entry, arguments):
-        """Run a tool entry. Access, permissions and arguments are checked first, then
-        the call runs, one at a time unless it may run concurrently.
+        """Run a tool entry. Permissions and arguments are checked first, then the
+        call runs, one at a time unless it may run concurrently.
 
         Returns the tool's raw value; raises on failure.
         """
         with call_log.logged(call_log.TOOL, entry.name, arguments):
-            self._mcp._check_enabled()
             self._mcp.permissions.require(*entry.requires, what=entry.name)
             try:
                 arguments = bind_arguments(
@@ -534,8 +603,9 @@ class MCPProtocol:
                 raise _InvalidParams(msg)
 
         with call_log.logged(call_log.RESOURCE, entry.uri):
-            self._mcp._check_enabled()
-            value = await _call(entry.fn, {})
+            # As a tool call: one at a time, and what it changes is flushed
+            async with self.locked():
+                value = await self._call_flushing(entry.fn, {})
         return to_resource_contents(entry.uri, value, entry.mime_type)
 
     # -------------------------------------------------------------------------
@@ -564,14 +634,14 @@ class MCPProtocol:
 
         arguments = params.get("arguments") or {}
         with call_log.logged(call_log.PROMPT, name, arguments):
-            self._mcp._check_enabled()
             try:
                 inspect.signature(entry.fn).bind(**arguments)
             except TypeError as e:
                 msg = f"Invalid arguments for prompt {name}: {e}"
                 raise _InvalidParams(msg) from None
 
-            value = await _call(entry.fn, arguments)
+            async with self.locked():
+                value = await self._call_flushing(entry.fn, arguments)
         return {
             **_optional(description=entry.description),
             "messages": to_prompt_messages(value),

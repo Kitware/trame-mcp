@@ -22,6 +22,12 @@ def new_server():
     return get_server(f"test_mcp_core_{next(_counter)}")
 
 
+async def input_schema(mcp, name):
+    """The input schema agents get for the tool ``name``."""
+    (tool,) = [t for t in await mcp.client().list_tools() if t["name"] == name]
+    return tool["inputSchema"]
+
+
 @pytest.fixture(autouse=True)
 def _no_launch_options(monkeypatch):
     for name in LAUNCH_VARIABLES:
@@ -144,7 +150,8 @@ def test_the_context_is_never_exposed(server):
     assert server._mcp is None
 
 
-def test_off_by_default(monkeypatch):
+@pytest.mark.asyncio
+async def test_off_by_default(monkeypatch, run_server):
     monkeypatch.setenv("TRAME_ARGS", "")
     server = new_server()
     mcp = server.mcp
@@ -159,7 +166,7 @@ def test_off_by_default(monkeypatch):
     assert mcp.enabled is False
     assert (mcp.locked, mcp.mutable) == ((), ())
     # nothing is mutable: once the server runs, access can't be turned on
-    mcp._start()
+    await run_server(mcp.server)
     assert mcp.locked == (
         "activate",
         "transport",
@@ -171,16 +178,18 @@ def test_off_by_default(monkeypatch):
     assert issubclass(MCPDisabledError, PermissionError)
 
 
-def test_the_application_turns_it_on_before_start(monkeypatch):
+@pytest.mark.asyncio
+async def test_the_application_turns_it_on_before_start(monkeypatch, run_server):
     monkeypatch.setenv("TRAME_ARGS", "")
     mcp = new_server().mcp
     mcp.enabled = True  # its own value: it holds once the server runs
-    mcp._start()
+    await run_server(mcp.server)
     mcp.enabled = False
     assert mcp.enabled is True
 
 
-def test_what_may_change_goes_through_the_layers(monkeypatch):
+@pytest.mark.asyncio
+async def test_what_may_change_goes_through_the_layers(monkeypatch, run_server):
     monkeypatch.setenv("TRAME_ARGS", "")
     server = new_server()
     server.cli.set_defaults(mcp_mutable="activate,transport")
@@ -188,7 +197,7 @@ def test_what_may_change_goes_through_the_layers(monkeypatch):
     mcp.mutable = "activate"  # the code wins over set_defaults()
     with pytest.raises(ValueError, match="unknown name 'secret'"):
         mcp.mutable = ["secret"]
-    mcp._start()
+    await run_server(mcp.server)
     assert mcp.mutable == ("activate",)
     with pytest.raises(RuntimeError, match="cannot change once the server"):
         mcp.mutable = ["transport"]
@@ -203,23 +212,24 @@ def test_what_may_change_goes_through_the_layers(monkeypatch):
     mcp = server.mcp
     mcp.mutable = "activate"
     assert mcp.mutable == ("transport",)
-    mcp._start()
+    await run_server(mcp.server)
     assert mcp.mutable == ("transport",)
 
     monkeypatch.setenv("TRAME_ARGS", "")
     server = new_server()
     server.cli.set_defaults(mcp_mutable="activate")
     mcp = server.mcp
-    mcp._start()
+    await run_server(mcp.server)
     assert mcp.mutable == ("activate",)
 
 
-def test_mcp_false_keeps_access_off(monkeypatch):
-    monkeypatch.setenv("TRAME_ARGS", "--mcp false")
+@pytest.mark.asyncio
+async def test_no_mcp_keeps_access_off(monkeypatch, run_server):
+    monkeypatch.setenv("TRAME_ARGS", "--no-mcp")
     mcp = new_server().mcp
     assert mcp.locked == ("activate",)
     mcp.enabled = True
-    mcp._start()
+    await run_server(mcp.server)
     mcp.enabled = True
     assert mcp.enabled is False
 
@@ -308,6 +318,26 @@ def test_configure_sets_options_and_none_leaves_them(server):
     assert mcp.name == server.name
 
 
+def test_the_name_is_safe_for_agents():
+    """Agents build tool names from it (mcp__<name>__<tool>), and the printed
+    Codex command uses it as a TOML key, where a "." would nest tables."""
+    number = next(_counter)
+    mcp = get_server(f"my.app {number}").mcp
+    assert mcp.name == f"my_app_{number}"  # the server's, made safe
+
+    for name in ("my.app", "my app", "a=b", "café"):
+        with pytest.raises(ValueError, match="may only hold letters"):
+            mcp.name = name
+        with pytest.raises(ValueError, match="may only hold letters"):
+            mcp.configure(name=name)
+    assert mcp.name == f"my_app_{number}"
+
+    mcp.name = "viewer-2_b"
+    assert mcp.name == "viewer-2_b"
+    mcp.name = ""  # back to the server's
+    assert mcp.name == f"my_app_{number}"
+
+
 def test_max_response_tokens(server):
     mcp = server.mcp
     mcp.max_response_tokens = 500
@@ -330,7 +360,8 @@ def test_allowed_origins_take_one_or_several(server):
     assert http.allowed_origins == ()
 
 
-def test_transports(server):
+@pytest.mark.asyncio
+async def test_transports(server, run_server):
     mcp = server.mcp
     mcp.transports = []  # agents in the process only
     assert mcp.transports == ()
@@ -345,7 +376,7 @@ def test_transports(server):
             mcp.transports = bad
     assert mcp.transports == ("http",)
 
-    mcp._start()  # its value at start holds: transport isn't mutable
+    await run_server(mcp.server)  # its value at start holds: transport isn't mutable
     mcp.transports = []
     assert mcp.transports == ("http",)
     assert "transport" in mcp.locked
@@ -356,7 +387,8 @@ def test_transports(server):
 # -----------------------------------------------------------------------------
 
 
-def test_tool_decorator_bare_and_options(mcp):
+@pytest.mark.asyncio
+async def test_tool_decorator_bare_and_options(mcp):
     @mcp.tool
     def alpha(x: int) -> int:
         """Add one."""
@@ -371,12 +403,13 @@ def test_tool_decorator_bare_and_options(mcp):
     assert mcp.get_tool("alpha").description == "Add one."
     assert mcp.get_tool("beta_renamed").description == "custom"
     assert mcp.get_tool("beta") is None
-    schema = mcp._input_schema(mcp.get_tool("alpha"))
+    schema = await input_schema(mcp, "alpha")
     assert schema["required"] == ["x"]
     assert schema["properties"] == {"x": {"type": "integer"}}
 
 
-def test_bound_methods_are_tools_resources_and_prompts(mcp):
+@pytest.mark.asyncio
+async def test_bound_methods_are_tools_resources_and_prompts(mcp):
     class CoreViewer:
         def screenshot(self, width: int = 300) -> str:
             """Capture the view."""
@@ -397,7 +430,7 @@ def test_bound_methods_are_tools_resources_and_prompts(mcp):
     tool = mcp.get_tool("screenshot")
     assert tool.description == "Capture the view."
     assert tool.fn() == "300px"
-    assert list(mcp._input_schema(tool)["properties"]) == ["width"]
+    assert list((await input_schema(mcp, "screenshot"))["properties"]) == ["width"]
 
     resource = mcp.get_resource("viewer://guide")
     assert (resource.name, resource.mime_type) == ("guide", "text/markdown")
@@ -557,7 +590,8 @@ def test_a_full_tool_name_over_64_characters_raises(mcp):
         mcp.tool(fn, name="d" * (room + 1))
 
 
-def test_a_longer_name_set_later_is_checked_at_start(mcp, caplog):
+@pytest.mark.asyncio
+async def test_a_longer_name_set_later_is_checked_at_start(mcp, caplog, run_server):
     @mcp.tool
     def reset():
         pass
@@ -567,7 +601,7 @@ def test_a_longer_name_set_later_is_checked_at_start(mcp, caplog):
         mcp.tool(lambda: None, name="other")
 
     with caplog.at_level(logging.WARNING, logger="trame_mcp"):
-        mcp._start()
+        await run_server(mcp.server)
     assert (
         f"Tool 'reset': its full name 'mcp__{'n' * 60}__reset' has 72 characters"
         in caplog.text
@@ -584,8 +618,7 @@ def test_the_launch_flags_are_part_of_the_server_cli(server):
     cli = server.cli
     args, unknown = cli.parse_known_args(
         [
-            "--mcp",
-            "no",
+            "--no-mcp",
             "--mcp-transport",
             "http",
             "--mcp-permission-allow",
@@ -612,14 +645,15 @@ def test_the_launch_flags_are_part_of_the_server_cli(server):
     assert (args.mcp_hide_secret, args.mcp_log) == (True, True)
     assert unknown == ["--app-option"]  # harmless to apps that don't use MCP
 
-    args, unknown = cli.parse_known_args(["--no-mcp", "--mcp-deny", "files"])
+    args, unknown = cli.parse_known_args(["--mcp-deny", "files"])
     assert {
         k: v for k, v in vars(args).items() if k.startswith("mcp") and v is not None
     } == {}
-    assert unknown == ["--no-mcp", "--mcp-deny", "files"]  # no such flags
+    assert unknown == ["--mcp-deny", "files"]  # no such flag
 
 
-def test_the_layers(monkeypatch):
+@pytest.mark.asyncio
+async def test_the_layers(monkeypatch, run_server):
     """trame's defaults < server.cli.set_defaults() < the application's code <
     the launch flags."""
     monkeypatch.setenv("TRAME_ARGS", "--mcp-transport http --mcp-auth-key from-cli")
@@ -635,7 +669,7 @@ def test_the_layers(monkeypatch):
         mcp=True, mcp_transport="none", mcp_auth_key="from-app", mcp_hide_secret=True
     )
     assert mcp.enabled is False
-    mcp._start()
+    await run_server(mcp.server)
     assert mcp.enabled is True  # server.cli.set_defaults()
     assert mcp.transports == ("http",)  # the launch flags'
     assert mcp.http.secret == "from-cli"
@@ -644,7 +678,8 @@ def test_the_layers(monkeypatch):
     assert mcp.enabled is True
 
 
-def test_the_code_wins_over_set_defaults(monkeypatch):
+@pytest.mark.asyncio
+async def test_the_code_wins_over_set_defaults(monkeypatch, run_server):
     monkeypatch.setenv("TRAME_ARGS", "")
     server = new_server()
     server.cli.set_defaults(mcp=True, mcp_transport="none", mcp_auth_key="from-app")
@@ -652,7 +687,7 @@ def test_the_code_wins_over_set_defaults(monkeypatch):
     mcp.enabled = False  # even the value it already has
     mcp.transports = ["http"]
     mcp.http.secret = "from-code"
-    mcp._start()
+    await run_server(mcp.server)
     assert (mcp.enabled, mcp.transports, mcp.http.secret) == (
         False,
         ("http",),
@@ -660,28 +695,32 @@ def test_the_code_wins_over_set_defaults(monkeypatch):
     )
 
 
-def test_the_launch_takes_back_what_the_application_made_mutable(monkeypatch):
-    # The application lets its switch turn access on: --mcp false only sets the
+@pytest.mark.asyncio
+async def test_the_launch_takes_back_what_the_application_made_mutable(
+    monkeypatch, run_server
+):
+    # The application lets its switch turn access on: --no-mcp only sets the
     # starting value
-    monkeypatch.setenv("TRAME_ARGS", "--mcp false")
+    monkeypatch.setenv("TRAME_ARGS", "--no-mcp")
     server = new_server()
     server.cli.set_defaults(mcp_mutable="activate")
     mcp = server.mcp
-    mcp._start()
+    await run_server(mcp.server)
     mcp.enabled = True
     assert mcp.enabled is True
 
     # ... unless the launch makes nothing mutable
-    monkeypatch.setenv("TRAME_ARGS", "--mcp false --mcp-mutable none")
+    monkeypatch.setenv("TRAME_ARGS", "--no-mcp --mcp-mutable none")
     server = new_server()
     server.cli.set_defaults(mcp_mutable="activate")
     mcp = server.mcp
-    mcp._start()
+    await run_server(mcp.server)
     mcp.enabled = True
     assert mcp.enabled is False
 
 
-def test_launch_options_hold_for_the_whole_run(monkeypatch):
+@pytest.mark.asyncio
+async def test_launch_options_hold_for_the_whole_run(monkeypatch, run_server):
     # trame reads TRAME_ARGS instead of sys.argv when running under pytest
     monkeypatch.setenv(
         "TRAME_ARGS",
@@ -697,7 +736,7 @@ def test_launch_options_hold_for_the_whole_run(monkeypatch):
         (True, ("activate", "transport", "permission-allow", "permission-deny")),
     ):
         if start:
-            mcp._start()
+            await run_server(mcp.server)
         mcp.configure(enabled=False, transports=["http"])
         mcp.http.secret = "from-code"
         mcp.permissions["files"] = True
@@ -711,21 +750,27 @@ def test_launch_options_hold_for_the_whole_run(monkeypatch):
         assert mcp.permissions.locked == ("files",)
 
 
-def test_mutable_launch_options_change_once_running(monkeypatch, caplog):
+@pytest.mark.asyncio
+async def test_mutable_launch_options_change_once_running(
+    monkeypatch, caplog, run_server
+):
     monkeypatch.setenv(
         "TRAME_ARGS",
-        "--mcp off --mcp-transport none --mcp-permission-deny files "
+        "--no-mcp --mcp-transport none --mcp-permission-deny files "
         "--mcp-auth-key from-cli --mcp-mutable activate,transport,permission-deny",
     )
     mcp = new_server().mcp
     mcp.permissions.declare("files", "Read files")
 
-    # until start, the launch values win
+    # until start, the launch values win: as the launch asks, so only at INFO
     with caplog.at_level(logging.INFO, logger="trame_mcp"):
         mcp.configure(enabled=True, transports=["http"])
-    assert (
-        "Ignoring the application's change to agent access: set at launch (--mcp)"
-    ) in caplog.text
+    ignored = [r for r in caplog.records if "Ignoring" in r.getMessage()]
+    assert (ignored[0].levelname, ignored[0].getMessage()) == (
+        "INFO",
+        "Ignoring the application's change to agent access: set at launch "
+        "(--mcp or --no-mcp)",
+    )
     mcp.permissions["files"] = True
     assert (mcp.enabled, mcp.transports, mcp.permissions["files"]) == (
         False,
@@ -734,7 +779,7 @@ def test_mutable_launch_options_change_once_running(monkeypatch, caplog):
     )
     assert mcp.locked == ("activate", "transport", "permission-deny")
 
-    mcp._start()
+    await run_server(mcp.server)
     assert mcp.locked == ("permission-allow",)
     mcp.configure(enabled=True, transports=["http"])
     assert (mcp.enabled, mcp.transports) == (True, ("http",))
@@ -747,9 +792,13 @@ def test_mutable_launch_options_change_once_running(monkeypatch, caplog):
     assert mcp.http.secret == "from-cli"
 
 
-def test_the_applications_values_hold_once_running(monkeypatch):
+@pytest.mark.asyncio
+async def test_the_applications_values_hold_once_running(
+    monkeypatch, caplog, run_server
+):
     """What no flag sets is the application's until the server starts; then it
-    holds, as everything does unless mutable."""
+    holds, as everything does unless mutable, and an assignment that can't
+    apply warns: likely a switch in the app's UI that does nothing."""
     monkeypatch.setenv("TRAME_ARGS", "--mcp")
     mcp = new_server().mcp
     assert mcp.locked == ("activate",)
@@ -762,15 +811,24 @@ def test_the_applications_values_hold_once_running(monkeypatch):
         "from-code",
         False,
     )
-    mcp._start()
-    mcp.transports = ["http"]
-    mcp.http.secret = "later"
-    mcp.permissions["files"] = True
+    await run_server(mcp.server)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="trame_mcp"):
+        mcp.transports = ["http"]
+        mcp.http.secret = "later"
+        mcp.permissions["files"] = True
     assert (mcp.transports, mcp.http.secret, mcp.permissions["files"]) == (
         (),
         "from-code",
         False,
     )
+    assert [r.getMessage() for r in caplog.records if r.levelname == "WARNING"] == [
+        "Ignoring the application's change to the transports: it can't change "
+        "while the server runs (mcp.mutable doesn't name transport)",
+        "Ignoring the application's change to the MCP key: it can't change while "
+        "the server runs",
+        "Not changing files: it can't change while the server runs (mcp.mutable)",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -779,7 +837,7 @@ def test_the_applications_values_hold_once_running(monkeypatch):
         ("", {}, False),  # off, and nothing may turn it on
         ("--mcp", {}, True),
         ("", {"mcp": True}, True),
-        ("--mcp false", {"mcp": True}, False),
+        ("--no-mcp", {"mcp": True}, False),
         ("", {"mcp_mutable": "activate"}, True),  # the application may turn it on
         ("--mcp-mutable none", {"mcp_mutable": "activate"}, False),
         ("--mcp --mcp-transport none", {}, False),
@@ -793,13 +851,14 @@ def test_whether_http_may_serve_without_server_mcp(argv, defaults, serves):
     assert may_serve_http_at_start(args) is serves
 
 
-def test_the_key_from_the_launch(monkeypatch):
+@pytest.mark.asyncio
+async def test_the_key_from_the_launch(monkeypatch, run_server):
     monkeypatch.setenv("TRAME_ARGS", "--mcp-auth-key from-cli")
     mcp = new_server().mcp
     assert mcp.http.secret == "from-cli"
     for start in (False, True):  # never mutable
         if start:
-            mcp._start()
+            await run_server(mcp.server)
         mcp.http.secret = "from-code"
         assert mcp.http.secret == "from-cli"
 
@@ -822,18 +881,35 @@ def test_the_key_from_a_file(monkeypatch, tmp_path):
         new_server().mcp  # noqa: B018
 
 
-def test_an_auto_key_is_random(monkeypatch):
+@pytest.mark.asyncio
+async def test_an_auto_key_is_random(monkeypatch, run_server):
+    """However "auto" is given: at launch, with set_defaults or in code."""
     monkeypatch.setenv("TRAME_ARGS", "--mcp-auth-key auto")
     first, second = new_server().mcp.http.secret, new_server().mcp.http.secret
     assert len(first) >= 32
     assert first != second != "auto"
 
+    monkeypatch.delenv("TRAME_ARGS")
+    server = new_server()
+    server.cli.set_defaults(mcp_auth_key="auto")
+    await run_server(server)
+    assert len(server.mcp.http.secret) >= 32
 
-def test_a_key_is_generated_at_start_when_none_is_set(server):
+    for assign in (
+        lambda http: setattr(http, "secret", "auto"),
+        lambda http: http.configure(secret="auto"),
+    ):
+        http = new_server().mcp.http
+        assign(http)
+        assert len(http.secret) >= 32  # not "auto", which anyone can send
+
+
+@pytest.mark.asyncio
+async def test_a_key_is_generated_at_start_when_none_is_set(server, run_server):
     mcp = server.mcp
     mcp.http.secret = "mine"
     mcp.http.secret = None  # back to a generated key
-    mcp._start()
+    await run_server(mcp.server)
     generated = mcp.http.secret
     assert len(generated) >= 32
     assert mcp.http._secret_generated is True

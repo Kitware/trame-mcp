@@ -89,9 +89,10 @@ def collector():
 # -----------------------------------------------------------------------------
 
 
-def test_agents_dont_see_the_parameter(mcp):
-    (tool,) = [t for t in mcp.list_tools() if t.name == "crunch"]
-    schema = mcp._input_schema(tool)
+@pytest.mark.asyncio
+async def test_agents_dont_see_the_parameter(mcp):
+    (tool,) = [t for t in await mcp.client().list_tools() if t["name"] == "crunch"]
+    schema = tool["inputSchema"]
     assert list(schema["properties"]) == ["steps"]
     assert schema["additionalProperties"] is False
 
