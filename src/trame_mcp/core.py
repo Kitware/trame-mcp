@@ -16,7 +16,7 @@ from trame_server.utils import share
 from trame_mcp import cli
 from trame_mcp.client import MCPClient
 from trame_mcp.endpoint import HTTP, HTTPTransport
-from trame_mcp.objects import OBJECT_TOOLS, ObjectLayer
+from trame_mcp.objects import ObjectLayer
 from trame_mcp.permissions import Permissions
 from trame_mcp.protocol import READ_ONLY_HINT, MCPDisabledError, MCPProtocol
 from trame_mcp.schema import (
@@ -26,6 +26,7 @@ from trame_mcp.schema import (
     parameter_hints,
     type_to_schema,
 )
+from trame_mcp.tools import OBJECT_TOOLS
 from trame_mcp.typeinfo import tool_reference_schema
 
 logger = logging.getLogger(__name__)
@@ -924,12 +925,14 @@ class MCP:
         try:
             for attr, marker, options in first_class_members(cls):
                 fn = getattr(component, attr)
+                # Named after the class attribute, as @mcp.method is, whatever
+                # __name__ a decorator under the marker leaves
                 if marker == TOOL_MARKER:
                     key = options["name"] or attr
                     self._check_free(self._tools, key, "tool", cls)
                     self._add_tool(
                         fn,
-                        name=options["name"],
+                        name=key,
                         description=options["description"],
                         annotations=_tool_annotations(
                             options["read_only"], options["annotations"]
@@ -946,7 +949,7 @@ class MCP:
                 elif marker == PROMPT_MARKER:
                     key = options["name"] or attr
                     self._check_free(self._prompts, key, "prompt", cls)
-                    self._add_prompt(fn, **options)
+                    self._add_prompt(fn, **{**options, "name": key})
                     added.append((self._prompts, key))
         except Exception:
             for registry, key in added:

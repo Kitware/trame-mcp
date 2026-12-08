@@ -252,7 +252,7 @@ def check_progress(fn, label):
 
 def _json_safe(value):
     try:
-        json.dumps(value)
+        json.dumps(value, allow_nan=False)
     except (TypeError, ValueError):
         return False
     return True

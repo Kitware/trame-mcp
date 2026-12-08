@@ -18,6 +18,7 @@ import re
 
 from trame_mcp import call_log, progress
 from trame_mcp.content import (
+    NotJSONError,
     to_error_result,
     to_prompt_messages,
     to_resource_contents,
@@ -214,6 +215,28 @@ def _reporter(params, notify):
     return progress.Reporter(send)
 
 
+def is_request(message):
+    """Whether ``message`` asks for a response: it has a method, and not a
+    ``notifications/`` one. A response from the client has no method."""
+    method = message.get("method") if isinstance(message, dict) else None
+    return isinstance(method, str) and not method.startswith(NOTIFICATION_PREFIX)
+
+
+def check_id(message):
+    """The error that a request without a valid id gets, or None. MCP requests
+    carry a string or an integer, never null. Without one, a request is not
+    run: JSON-RPC would take it for a notification, but MCP has none by that
+    name."""
+    rpc_id = message.get("id")
+    if isinstance(rpc_id, (str, int)) and not isinstance(rpc_id, bool):
+        return None
+    return _error(
+        None,
+        INVALID_REQUEST,
+        f"Invalid request: {message['method']} needs an id, a string or an integer",
+    )
+
+
 def check_request(message):
     """The error that a request naming its version gets before it is handled (an
     unsupported version, or missing client capabilities), or None. The HTTP
@@ -231,6 +254,15 @@ def check_request(message):
     if not isinstance(message["params"]["_meta"].get(CAPABILITIES_KEY), dict):
         return _error(rpc_id, INVALID_PARAMS, f"_meta must carry {CAPABILITIES_KEY}")
     return None
+
+
+def _not_sent(what, error):
+    """The message, logged as an error, about a result that cannot be sent
+    because JSON cannot hold it (:class:`NotJSONError`): an application bug,
+    found by the agent that got nothing."""
+    message = f"{what} ran, but its result cannot be sent as JSON: {error}"
+    logger.error(message)
+    return message
 
 
 def _describe_failure(name, error):
@@ -302,6 +334,8 @@ class MCPProtocol:
             return None
         if not isinstance(method, str):
             return _error(rpc_id, INVALID_REQUEST, "Invalid method")
+        if is_request(message) and (error := check_id(message)) is not None:
+            return error
 
         # The calls made while handling it know who asked (the call log)
         with call_log.request(_caller(message, session)):
@@ -351,6 +385,8 @@ class MCPProtocol:
             return _error(rpc_id, INVALID_PARAMS, str(e))
         except PermissionError as e:
             return _refusal(rpc_id, e)
+        except MCPError as e:
+            return _error(rpc_id, e.code, e.message, e.data)
         except Exception as e:
             logger.exception("Internal error handling %s", method)
             return _error(rpc_id, INTERNAL_ERROR, f"{type(e).__name__}: {e}")
@@ -515,17 +551,19 @@ class MCPProtocol:
                 raise _InvalidParams(msg)
 
         try:
-            value = await self._execute(entry, params.get("arguments"))
+            return await self._execute(entry, params.get("arguments"))
+        except NotJSONError as e:
+            return to_error_result(_not_sent(name, e))
         except Exception as e:
             return to_error_result(_describe_failure(name, e))
-
-        return to_tool_result(value, structured=self._mcp.structured_content)
 
     async def _execute(self, entry, arguments):
         """Run a tool entry. Permissions and arguments are checked first, then the
         call runs, one at a time unless it may run concurrently.
 
-        Returns the tool's raw value; raises on failure.
+        Returns the ``tools/call`` result; raises on failure, and with
+        :class:`NotJSONError` when the tool ran and returned what JSON cannot
+        hold.
         """
         with call_log.logged(call_log.TOOL, entry.name, arguments):
             self._mcp.permissions.require(*entry.requires, what=entry.name)
@@ -549,7 +587,7 @@ class MCPProtocol:
                 result = await self._call_flushing(entry.fn, arguments)
                 if entry.input_schema is None:  # the app's own tool
                     result = self._mcp._objects.encode_tool_result(result)
-            return result
+            return to_tool_result(result, structured=self._mcp.structured_content)
 
     @contextlib.asynccontextmanager
     async def locked(self, concurrent=False):
@@ -606,7 +644,12 @@ class MCPProtocol:
             # As a tool call: one at a time, and what it changes is flushed
             async with self.locked():
                 value = await self._call_flushing(entry.fn, {})
-        return to_resource_contents(entry.uri, value, entry.mime_type)
+            try:
+                return to_resource_contents(entry.uri, value, entry.mime_type)
+            except NotJSONError as e:
+                raise MCPError(
+                    INTERNAL_ERROR, _not_sent(f"The resource {entry.uri}", e)
+                ) from None
 
     # -------------------------------------------------------------------------
     # Prompts
@@ -642,7 +685,10 @@ class MCPProtocol:
 
             async with self.locked():
                 value = await self._call_flushing(entry.fn, arguments)
-        return {
-            **_optional(description=entry.description),
-            "messages": to_prompt_messages(value),
-        }
+            try:
+                messages = to_prompt_messages(value)
+            except NotJSONError as e:
+                raise MCPError(
+                    INTERNAL_ERROR, _not_sent(f"The prompt {name}", e)
+                ) from None
+        return {**_optional(description=entry.description), "messages": messages}

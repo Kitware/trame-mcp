@@ -6,14 +6,15 @@ import gc
 import itertools
 import json
 import logging
+from pathlib import Path
 from typing import Annotated, Literal
 
 import pytest
 from trame.app import TrameComponent, get_server
 from trame_common.decorators import mcp
-from trame_common.obj.mcp import MCPExposable
+from trame_common.obj.mcp import Field, MCPExposable
 
-from trame_mcp.objects import OBJECT_TOOLS
+from trame_mcp.tools import OBJECT_TOOLS
 
 _counter = itertools.count()
 
@@ -291,6 +292,51 @@ class Lens(MCPExposable, mcp={"description": "A camera lens"}):
         """Zoom back out."""
         self._zoom = 1.0
         return "Reset"
+
+
+class Filter(MCPExposable, mcp={"description": "A filter with fields"}):
+    """Fields with converters, as a package's type of class gives them
+    (trame-dataclass models): agents get values as the class encodes them."""
+
+    def __init__(self):
+        self.cutoff = Path("/data")  # a field holding what JSON cannot
+
+    @classmethod
+    def _mcp_field_names(cls):
+        return ("cutoff",)
+
+    @classmethod
+    def _mcp_fields(cls):
+        return {"cutoff": Field("cutoff", None, {"read_only": False})}
+
+    @classmethod
+    def _mcp_encode_field(cls, name, value):
+        assert name == "cutoff"
+        return value.as_posix()
+
+    @classmethod
+    def _mcp_decode_field(cls, name, value):
+        assert name == "cutoff"
+        if not value.startswith("/"):
+            msg = f"{value!r} is not absolute"
+            raise ValueError(msg)
+        return Path(value)
+
+
+@pytest.mark.asyncio
+async def test_fields_go_through_their_class_encoding(server):
+    item = Filter()
+    server.mcp.expose_object(item, "filter")
+    value = read(await ok(server, "object_get", target="filter"))
+    assert value["values"] == {"cutoff": "/data"}
+
+    await ok(server, "object_update", target="filter", values={"cutoff": "/scans"})
+    assert item.cutoff == Path("/scans")
+    message = await fails(
+        server, "object_update", target="filter", values={"cutoff": "scans"}
+    )
+    assert message == "Nothing was applied: cutoff: ValueError: 'scans' is not absolute"
+    assert item.cutoff == Path("/scans")
 
 
 @pytest.mark.asyncio
@@ -1262,6 +1308,126 @@ async def test_agents_create_components(server):
     assert tile.label == "north"
     assert results[0] == {"id": tile._id}
 
+    # A step's name is checked before it is used, whatever its type
+    for name in (["t"], {"t": 1}, "1t"):
+        message = await fails(
+            server, "object_batch", steps=[{"new": "Tile", "as": name}]
+        )
+        assert message == (
+            "Nothing was applied: steps[0].as: expected a name of letters, digits "
+            "and underscores"
+        )
+    message = await fails(
+        server,
+        "object_batch",
+        steps=[{"new": "Tile", "as": "t"}, {"new": "Tile", "as": "t"}],
+    )
+    assert message.endswith("steps[1].as: 't' already names an earlier step")
+
+
+class Stats(TrameComponent):
+    """Statistics of a selection."""
+
+    @mcp.property
+    def label(self) -> str:
+        return getattr(self, "_label", "stats")
+
+    @label.setter
+    def label(self, value: str):
+        self._label = value
+
+    @mcp.method(read_only=True)
+    def summary(self) -> str:
+        return f"{self.label}: mean 3.2"
+
+
+class Lab(TrameComponent):
+    def __init__(self, server):
+        super().__init__(server)
+        self._made, self._kept = [], []
+
+    @mcp.property
+    def kept(self) -> list[Stats]:
+        return list(self._kept)
+
+    @mcp.method(read_only=True)
+    def compute(self) -> Stats:
+        """New statistics, which no name reaches."""
+        self._made.append(Stats(self.server))  # held by the app, not exposed
+        return self._made[-1]
+
+    @mcp.method
+    def keep(self, stats: Stats) -> int:
+        self._kept.append(stats)
+        return len(self._kept)
+
+
+@pytest.mark.asyncio
+async def test_what_a_call_returns_and_no_name_reaches(server):
+    lab = Lab(server)
+    lab.mcp_expose("lab")
+
+    # Alone: read, and listed, since its id works in this reply only
+    value = await ok(server, "object_call", target="lab", method="compute")
+    stats_id = value["result"]["id"]
+    assert value["unattached"] == [{"id": stats_id}]
+    assert value["objects"][stats_id]["values"] == {"label": "stats"}
+    assert "Unknown object" in await fails(server, "object_get", target=stats_id)
+
+    # In a batch, later steps reach it: as a target, and as an argument
+    value = await ok(
+        server,
+        "object_batch",
+        steps=[
+            {"call": "lab", "method": "compute", "as": "s"},
+            {"update": "@s", "values": {"label": "kept"}},
+            {"call": "@s", "method": "summary"},
+            {"call": "lab", "method": "keep", "args": {"stats": "@s"}},
+            {"call": "lab", "method": "compute", "as": "t"},
+        ],
+    )
+    kept, dropped = lab._made[-2:]
+    assert value["results"][2:4] == ["kept: mean 3.2", 1]
+    assert lab._kept == [kept]
+    assert value["unattached"] == [{"id": dropped._id}]  # kept is attached now
+
+    # Reached through a read-only name, what it returns is read-only too
+    lab.mcp_unexpose()
+    server.mcp.expose_object(lab, "lab", read_only=True)
+    message = await fails(
+        server,
+        "object_batch",
+        steps=[
+            {"call": "lab", "method": "compute", "as": "s"},
+            {"update": "@s", "values": {"label": "x"}},
+        ],
+    )
+    assert "read-only" in message
+    assert await ok(
+        server,
+        "object_batch",
+        steps=[
+            {"call": "lab", "method": "compute", "as": "s"},
+            {"call": "@s", "method": "summary"},
+        ],
+    ) == {
+        "results": [{"id": lab._made[-1]._id}, "stats: mean 3.2"],
+        "objects": {lab._made[-1]._id: {"type": "Stats", "read_only": True}},
+        "unattached": [{"id": lab._made[-1]._id}],
+    }
+
+
+@pytest.mark.asyncio
+async def test_an_app_tool_lists_what_no_name_reaches(server):
+    lab = Lab(server)
+
+    @server.mcp.tool
+    def fresh_stats() -> Stats:
+        return lab.compute()
+
+    value = await ok(server, "fresh_stats")
+    assert value["unattached"] == [{"id": lab._made[-1]._id}]
+
 
 # -----------------------------------------------------------------------------
 # Response budget and instructions
@@ -1333,6 +1499,125 @@ async def test_cut_values_count_from_what_was_read(server):
         f'{shown} of 30 items shown; object_get("{ledger._id}", '
         f'properties=["entries"]) alone for more'
     )
+
+
+class Survey(TrameComponent):
+    @mcp.method(read_only=True)
+    def cells(self, count: int) -> dict:
+        return {f"cell_{i}": i for i in range(count)}
+
+    @mcp.method(read_only=True)
+    def record(self) -> dict:
+        return {"id": 10**300, "notes": "y" * 3000, "log": list(range(1000))}
+
+
+@pytest.mark.asyncio
+async def test_large_dicts_fit_the_budget(server):
+    server.mcp.max_response_tokens = 500  # 2000 characters
+    survey = Survey(server)
+    survey.mcp_expose("survey")
+
+    # Many small values: keys are left out
+    value = await ok(
+        server, "object_call", target="survey", method="cells", args={"count": 2000}
+    )
+    assert len(json.dumps(value)) <= 2000
+    shown = len(value["result"])
+    assert 0 < shown < 2000
+    assert list(value["result"]) == [f"cell_{i}" for i in range(shown)]
+    assert value["more"] == (f"{shown} of 2000 keys shown to fit the response budget")
+
+    # Values that can be cut are cut first, and every key stays
+    value = await ok(server, "object_call", target="survey", method="record")
+    assert len(json.dumps(value)) <= 2000
+    assert list(value["result"]) == ["id", "notes", "log"]
+    assert value["result"]["id"] == 10**300
+    assert value["more"] == "shortened to fit the response budget"
+
+    # Within the budget: as is, with no note
+    value = await ok(
+        server, "object_call", target="survey", method="cells", args={"count": 3}
+    )
+    assert value == {"cell_0": 0, "cell_1": 1, "cell_2": 2}
+
+
+class Samples:
+    """Like a numpy array: not JSON until the application converts it."""
+
+    def tolist(self):
+        return [1, 2]
+
+
+class Scan(TrameComponent):
+    @mcp.property
+    def name(self) -> str:
+        return "scan"
+
+    @mcp.property
+    def folder(self) -> str:
+        return Path("/data")
+
+    @mcp.property
+    def samples(self) -> list[int]:
+        return Samples()
+
+    @mcp.property
+    def tags(self) -> set[str]:
+        return {"b", "a"}
+
+    @mcp.property
+    def mean(self) -> float:
+        return float("nan")
+
+    @mcp.method(read_only=True)
+    def files(self) -> dict:
+        return {"files": [Path("/data/a.vti")]}
+
+    @mcp.method(read_only=True)
+    def histogram(self) -> list:
+        return Samples()
+
+
+@pytest.mark.asyncio
+async def test_values_json_cannot_hold(server, caplog):
+    scan = Scan(server)
+    scan.mcp_expose("scan")
+
+    # A property: that one is not read, and the others are
+    value = read(await ok(server, "object_get", target="scan"))
+    assert value["values"] == {"name": "scan", "tags": ["a", "b"]}
+    assert value["errors"] == {
+        "folder": "cannot be sent as JSON: PosixPath at folder",
+        "samples": "cannot be sent as JSON: Samples at samples",
+        "mean": "cannot be sent as JSON: nan at mean (JSON has no NaN or infinity)",
+    }
+
+    # A method's result: it ran, and the agent reads why it got nothing
+    with caplog.at_level(logging.ERROR, logger="trame_mcp.objects"):
+        message = await fails(server, "object_call", target="scan", method="files")
+        assert message == (
+            "Scan.files ran, but its result cannot be sent as JSON: PosixPath at "
+            "result.files[0]"
+        )
+        message = await fails(server, "object_call", target="scan", method="histogram")
+        assert message == (
+            "Scan.histogram ran, but its result cannot be sent as JSON: Samples at "
+            "result"
+        )
+        message = await fails(
+            server,
+            "object_batch",
+            steps=[
+                {"call": "scan", "method": "files"},
+                {"call": "scan", "method": "files"},
+            ],
+        )
+        assert message.startswith(
+            "steps[0] (call files on scan) failed: Scan.files ran, but its result "
+            "cannot be sent as JSON"
+        )
+    errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert len(errors) == 3  # one each, as the application's bugs they are
 
 
 @pytest.mark.asyncio
@@ -1452,6 +1737,60 @@ async def test_first_class_markers(server):
     assert not server.mcp.list_prompts()
     second = Console(server)
     assert server.mcp.get_tool("status").fn.__self__ is second
+
+
+def unwrapped(fn):
+    """A decorator that leaves its own ``__name__`` (no ``functools.wraps``)."""
+
+    def wrapper(*args, **kwargs):
+        return fn(*args, **kwargs)
+
+    return wrapper
+
+
+class Toolbox(TrameComponent):
+    @mcp.tool
+    @unwrapped
+    def reset_camera(self) -> str:
+        return "reset"
+
+    @mcp.tool
+    @unwrapped
+    def screenshot(self) -> str:
+        return "png"
+
+    @mcp.prompt
+    @unwrapped
+    def review(self) -> str:
+        return "Review"
+
+
+class Clash(TrameComponent):
+    @mcp.tool
+    @unwrapped
+    def reset_camera(self) -> str:
+        return "reset"
+
+    @mcp.tool(name="object_get")
+    def oops(self) -> str:
+        return "never added"
+
+
+@pytest.mark.asyncio
+async def test_tools_are_named_after_their_attribute(server):
+    def app_tools(mcp):
+        return [t.name for t in mcp.list_tools() if t.name not in OBJECT_TOOLS]
+
+    Toolbox(server)
+    assert app_tools(server.mcp) == ["reset_camera", "screenshot"]
+    assert [p.name for p in server.mcp.list_prompts()] == ["review"]
+    assert await ok(server, "screenshot") == "png"
+
+    # One that cannot be added: none are, and its own error says why
+    other = get_server(f"test_mcp_objects_{next(_counter)}")
+    with pytest.raises(ValueError, match="built-in object tool"):
+        Clash(other)
+    assert app_tools(other.mcp) == []
 
 
 @pytest.mark.asyncio

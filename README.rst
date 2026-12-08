@@ -101,14 +101,17 @@ Development
 
 .. code-block:: bash
 
-    # Create a venv and install the package with its development dependencies
-    python -m venv .venv
+    # Create venv and install all dependencies
+    uv sync --all-extras --dev
+
+    # Activate environment
     source .venv/bin/activate
-    pip install -e ".[dev]"
 
-    # Run the tests
-    pytest
-
-    # Install the commit checks, and run them
+    # Install commit analysis
     pre-commit install
+
+    # Run pre-commit
     pre-commit run --all-files
+
+    # Run tests
+    pytest

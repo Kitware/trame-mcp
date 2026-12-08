@@ -125,3 +125,6 @@ dmypy.json
 
 # Cython debug symbols
 cython_debug/
+
+# uv sync writes it; dependencies are not locked
+uv.lock

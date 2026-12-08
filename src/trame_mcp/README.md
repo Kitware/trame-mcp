@@ -41,7 +41,9 @@ on the trame web server's port. Agents inside the app's process use
 | `endpoint/aiohttp.py` | Serves `MCPEndpoint` on aiohttp, trame's default web server                                                                                                                     |
 | `protocol.py`         | `MCPProtocol`: the JSON-RPC dispatch, independent of the transport                                                                                                              |
 | `client.py`           | `MCPClient`, the client for agents inside the process                                                                                                                           |
-| `objects.py`          | `ObjectLayer`: what agents reach, and the object tools                                                                                                                          |
+| `objects.py`          | `ObjectLayer`: what agents reach, and how it is read, written, called and replied with                                                                                          |
+| `tools/objects.py`    | The object tools working on one object: `object_list`, `object_types`, `object_get`, `object_update`, `object_call`                                                             |
+| `tools/batch.py`      | `object_batch`: steps that build, call and update, checked before any runs                                                                                                      |
 | `typeinfo.py`         | What agents see of a class, and type names                                                                                                                                      |
 | `schema.py`           | JSON Schemas from type hints, and validation of what agents send                                                                                                                |
 | `budget.py`           | Keeps replies under `mcp.max_response_tokens`                                                                                                                                   |
@@ -57,6 +59,11 @@ data, and gives each instance a process-wide id, `_id` (`"0x1"`, `"0x2"`, ...).
 Types of classes adapt it through its `_mcp_*` hooks: components ask to be held
 weakly (`_mcp_hold_weakly`), and trame-dataclass models give their fields, their
 constructor, and `_mcp_settle()`, which waits for the work a change starts.
+Models also convert a field's value as their client does (a `FieldEncoder`),
+with `_mcp_encode_field(name, value)` and `_mcp_decode_field(name, value)`.
+`MCPExposable` has no default for those two yet: the object layer calls them
+when a class has them, and leaves values as they are otherwise. They move to
+trame-common, as defaults that do that, when it next changes.
 
 ## Creation and life cycle
 
@@ -97,14 +104,14 @@ sequenceDiagram
   flags don't depend on when they are read, so they apply now: the app's
   assignments to what they set are ignored (`mcp.locked` names them). Before the
   server starts, an assignment records the app's own value.
-- **Start.** `MCP._start()` runs when the server binds its port. The first
-  time (`MCP._settle()`), it applies `server.cli.set_defaults()` where neither
-  the flags nor the app's code set anything, so that the app can give them
-  anywhere before, and settles `mcp.mutable`, through the same layers. From
-  then on, only what it names (`activate`, `transport`, `permission-allow`,
-  `permission-deny`) may change, whoever set it; by default, nothing. If no key
-  was set, it generates the one agents must send (`mcp.http.secret`), which
-  never changes after.
+- **Start.** `MCP._start()` runs when the server binds its port. The first time
+  (`MCP._settle()`), it applies `server.cli.set_defaults()` where neither the
+  flags nor the app's code set anything, so that the app can give them anywhere
+  before, and settles `mcp.mutable`, through the same layers. From then on, only
+  what it names (`activate`, `transport`, `permission-allow`, `permission-deny`)
+  may change, whoever set it; by default, nothing. If no key was set, it
+  generates the one agents must send (`mcp.http.secret`), which never changes
+  after.
 - **Mounting.** Then `hooks.bind` mounts `/mcp` with `endpoint/aiohttp.py` if
   agents in other processes may ever connect in this run: access and the HTTP
   transport are on, or `mcp.mutable` lets them turn on. aiohttp freezes its
@@ -113,9 +120,9 @@ sequenceDiagram
   access is off. wslink's other backends give trame no HTTP server to mount on:
   `generic` carries no HTTP at all, `jupyter` (trame-jupyterlab-extension) runs
   the app in the kernel while Jupyter's HTTP server is another process, and
-  `tornado` doesn't hand trame its application. There, agents in the process
-  use `server.mcp.client()`, and a host that owns an HTTP server can route
-  requests to `MCPEndpoint` itself.
+  `tornado` doesn't hand trame its application. There, agents in the process use
+  `server.mcp.client()`, and a host that owns an HTTP server can route requests
+  to `MCPEndpoint` itself.
 - **Ready.** Once the port is known (`port_callback`), `MCP._on_ready()` logs
   likely exposure mistakes (`ObjectLayer.audit`) the first time, and prints how
   to connect if access is on.
@@ -125,10 +132,9 @@ run: the new address is announced, and what changed while the server ran
 (`enabled`, the permissions...) is kept, as the state is.
 
 An `MCP` created after the server started runs `_start()` from its constructor,
-announces access at once if it is live, and checks the exposure on the next
-turn of the loop, once the code that created it has exposed what it was
-created for. Created in an `on_server_ready` callback, the ready hook checks it
-first.
+announces access at once if it is live, and checks the exposure on the next turn
+of the loop, once the code that created it has exposed what it was created for.
+Created in an `on_server_ready` callback, the ready hook checks it first.
 
 **Child servers** (`server.create_child_server()`) share their root's MCP
 server. As for `State` and `Controller`, a child's `server.mcp` is an `MCP`
@@ -146,8 +152,8 @@ Two things to know first:
   request's `_meta`, and has no session. Clients of earlier revisions open with
   `initialize`, and get a session id. Both are served.
 - **The call lock.** Agent calls run one at a time: `MCPProtocol` holds a lock
-  around each tool call, resource read and prompt get, unless the tool is
-  marked `concurrent` or `mcp.concurrent_calls` is set.
+  around each tool call, resource read and prompt get, unless the tool is marked
+  `concurrent` or `mcp.concurrent_calls` is set.
 
 An agent calls a tool over HTTP:
 
@@ -177,9 +183,9 @@ sequenceDiagram
 - `with server.state:` flushes what the call changed, for resources and prompts
   too. An HTTP request never triggers a flush by itself, so without it, the
   changes would neither reach browsers nor run `@state.change` reactions.
-- While access is off, every request is refused: over HTTP with a 503 before
-  the protocol sees it, and in the protocol with `MCPDisabledError`, whose
-  `data` is `{"reason": "disabled"}`, for every other way in.
+- While access is off, every request is refused: over HTTP with a 503 before the
+  protocol sees it, and in the protocol with `MCPDisabledError`, whose `data` is
+  `{"reason": "disabled"}`, for every other way in.
 - A request is cancelled when its client disconnects. Clients before 2026-07-28
   can also send `notifications/cancelled`, which reaches only the requests of
   their session: `MCPProtocol.handle`'s `session` is the connection a request
@@ -209,8 +215,8 @@ methods, and only read-only callables can take it.
 agents see, and gives each type a name unique in the app. Members whose
 permissions are denied are left out.
 
-**The object tools** are added on the first exposure, so objects coming and
-going never change the tool list:
+**The object tools** (`tools/`) are added on the first exposure, so objects
+coming and going never change the tool list. They work through the layer:
 
 | Tool            | Does                                                                                           |
 | --------------- | ---------------------------------------------------------------------------------------------- |
@@ -222,9 +228,12 @@ going never change the tool list:
 | `object_batch`  | Validates every step, then runs them under one lock                                            |
 
 **Replies** are `{"result", "objects", "more"}`: `result` refers to objects by
-id, and `objects` holds each object read, once. `budget.py` keeps a reply under
-`max_response_tokens` by leaving out the objects farthest from what was read
-first. `more` lists what was cut, with the call that returns it.
+id, and `objects` holds each object read, once. A call's result that no name
+reaches is listed in `unattached`, since its id works in that reply only; within
+a batch, later steps reach what earlier steps built or returned (`BatchScope`).
+`budget.py` keeps a reply under `max_response_tokens` by leaving out the objects
+farthest from what was read first. `more` lists what was cut, with the call that
+returns it.
 
 **Settling.** After a call or an update, the layer awaits the object's
 `_mcp_settle()`, so that the reply includes what the change derived.
@@ -259,13 +268,21 @@ first. `more` lists what was cut, with the call that returns it.
 - `mcp.http.allowed_origins` are kept and compared as browsers send origins:
   lower-case, without a default port.
 - Replies stay under `max_response_tokens`, and what is cut says how to get it.
+  Values inside are cut before keys are left out.
+- Agents get JSON values only, as trame's clients get only what msgpack holds:
+  the application converts anything else itself, numpy included, or declares how
+  (a model field's `FieldEncoder`), and nothing is guessed. Tuples and sets are
+  arrays, as their schemas say. NaN and infinity have no JSON form: JavaScript's
+  parser would refuse the whole reply. A result that can't be sent is an error
+  saying that the call ran, logged as the application's bug; a property is
+  listed in its object's `errors` instead.
 - The launch flags have the last word over the app's defaults, for `mcp.mutable`
   too. Nothing is mutable by default: once the server runs, a value changes only
   if `mcp.mutable` names it, whoever set it, so a plain `python app.py` keeps
-  agents off for the whole run. The key never changes once the server runs.
-  An assignment that can't apply is ignored, with a warning while the server
-  runs (likely a switch in the app's UI that does nothing), and at INFO before,
-  when a launch flag overrides the app as it should.
+  agents off for the whole run. The key never changes once the server runs. An
+  assignment that can't apply is ignored, with a warning while the server runs
+  (likely a switch in the app's UI that does nothing), and at INFO before, when
+  a launch flag overrides the app as it should.
 - Permissions are two lists, an allow list and a deny list, and deny always
   wins. A layer replaces what lower layers say only of the permissions it names,
   unless it gives a sentinel, which acts on every permission: `none` empties the
@@ -286,6 +303,6 @@ first. `more` lists what was cut, with the call that returns it.
 | Serve on another web server              | A module in `endpoint/` that turns its requests into `HTTPRequest`s for `MCPEndpoint.post`, mounted from `hooks.bind` |
 | Add a transport                          | Its name in `TRANSPORTS` (`core.py`), and code feeding `MCPProtocol.handle()`, as `client.py` does                    |
 | Serve a new MCP method                   | The handler tables in `MCPProtocol.__init__`                                                                          |
-| Change the object tools or their replies | `objects.py` (their descriptions are its `*_DESCRIPTION` constants), and `budget.py`                                  |
+| Change the object tools or their replies | `tools/` (their descriptions are its `*_DESCRIPTION` constants), `objects.py` and `budget.py`                         |
 | Support a new type in signatures         | `schema.py`: `type_to_schema`, `validate`, `from_json`                                                                |
 | Change what agents see of a class        | `typeinfo.py`                                                                                                         |

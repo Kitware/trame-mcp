@@ -18,6 +18,7 @@ from trame_common.obj.component import TrameComponent
 from trame_server.client import WsLinkSession
 from trame_server.protocol import CoreServer
 
+from trame_mcp import Progress
 from trame_mcp.core import endpoint_mounted
 from trame_mcp.endpoint import (
     HTTPRequest,
@@ -225,6 +226,24 @@ async def test_notifications_are_acknowledged_without_a_body(handler):
 
 
 @pytest.mark.asyncio
+async def test_a_request_without_an_id_is_refused(handler, mcp):
+    calls = []
+
+    @mcp.tool
+    def reset() -> str:
+        calls.append(1)
+        return "reset"
+
+    call = {"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "reset"}}
+    for message in (call, {**call, "id": None}):
+        # Headers that do not match: no check is skipped for want of an id
+        response = await handler.post(request(message, headers={"Mcp-Method": "ping"}))
+        assert response.status == 400
+        assert response.body["error"]["code"] == INVALID_REQUEST
+    assert calls == []
+
+
+@pytest.mark.asyncio
 async def test_bodies_it_does_not_take(handler):
     for body in (b"{not json", b"\xff\xfe"):
         response = await handler.post(request(body))
@@ -408,6 +427,38 @@ async def test_a_client_that_disconnects_cancels_its_call(handler, mcp, monkeypa
         handler.post(request(rpc("tools/call", {"name": "quick"}))), 1
     )
     assert response.body["result"]["content"][0]["text"] == "quick"
+
+
+@pytest.mark.asyncio
+async def test_a_client_gone_before_its_streamed_response(handler, mcp, caplog):
+    @mcp.tool
+    async def crunch(progress: Progress | None = None) -> str:
+        await progress(1, total=1)
+        return "crunched"
+
+    written = []
+
+    async def open_stream(_headers):
+        async def write(text):
+            if '"result"' in text:  # the client left once the tool was done
+                msg = "Cannot write to closing transport"
+                raise ConnectionResetError(msg)
+            written.append(text)
+
+        return write
+
+    message = rpc("tools/call", {"name": "crunch", "_meta": {"progressToken": "t"}})
+    sent = request(message, headers={"Accept": "application/json, text/event-stream"})
+    sent.open_stream = open_stream
+    with caplog.at_level(logging.INFO, logger="trame_mcp.endpoint.core"):
+        response = await handler.post(sent)
+
+    assert (response.status, response.streamed) == (499, True)
+    assert [json.loads(text.split("data: ")[1])["method"] for text in written] == [
+        "notifications/progress"
+    ]
+    (record,) = [r for r in caplog.records if "disconnected" in r.message]
+    assert record.levelno == logging.INFO
 
 
 @pytest.mark.asyncio

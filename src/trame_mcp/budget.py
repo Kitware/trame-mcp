@@ -33,9 +33,7 @@ MIN_STRING = 40
 
 def size(value) -> int:
     """The length of ``value`` as the compact JSON text a reply carries."""
-    return len(
-        json.dumps(value, separators=(",", ":"), ensure_ascii=False, default=str)
-    )
+    return len(json.dumps(value, separators=(",", ":"), ensure_ascii=False))
 
 
 def _cut_string(text, length):
@@ -71,77 +69,80 @@ def cap(value):
     return result, notes[0] if notes else SHORTENED
 
 
-def _cuttable(v):
-    return (isinstance(v, list) and len(v) > 1) or (
-        isinstance(v, str) and len(v) > MIN_STRING
-    )
+def _can_cut(v):
+    """Whether :func:`_cut` can make ``v`` smaller."""
+    if isinstance(v, str):
+        return len(v) > MIN_STRING
+    if isinstance(v, (list, dict)):
+        if len(v) != 1:
+            return len(v) > 1
+        (only,) = v.values() if isinstance(v, dict) else v
+        return _can_cut(only)
+    return False
 
 
-def _largest(value):
-    """The path to the node to cut next, or None. Lists and strings are cut, and
-    dicts are walked into, through their largest member each time."""
-    path, node = [], value
-    while True:
-        if isinstance(node, dict):
-            if not node:
-                return None
-            key = max(node, key=lambda k: size(node[k]))
-            if not (_cuttable(node[key]) or isinstance(node[key], (dict, list))):
-                return None
-            path.append(key)
-            node = node[key]
-            continue
-        if isinstance(node, list):
-            if not node:
-                return None
-            sizes = [size(v) for v in node]
-            big = max(range(len(node)), key=sizes.__getitem__)
-            # One item holding most of the list: cut inside it instead
-            inner = node[big]
-            if (
-                sizes[big] * 2 > sum(sizes)
-                and isinstance(inner, (dict, list, str))
-                and (len(node) == 1 or _cuttable(inner))
-            ):
-                path.append(big)
-                node = inner
-                continue
-            return path if len(node) > 1 else None
-        if isinstance(node, str) and len(node) > MIN_STRING:
-            return path
-        return None
+def _cut(v):
+    """``v``, which :func:`_can_cut`, one step smaller. A string loses half
+    its characters. A list loses half its items, unless one item holds most
+    of it: that item is cut instead. A dict keeps its keys while its values
+    can be cut, and loses half its keys after that."""
+    if isinstance(v, str):
+        return _cut_string(v, len(v) // 2)
+    if isinstance(v, list):
+        sizes = [size(item) for item in v]
+        big = max(range(len(v)), key=sizes.__getitem__)
+        if len(v) == 1 or (sizes[big] * 2 > sum(sizes) and _can_cut(v[big])):
+            return [*v[:big], _cut(v[big]), *v[big + 1 :]]
+        return v[: len(v) // 2]
+    cut, keys = _cut_values(v)
+    if keys:
+        return cut
+    return dict(list(v.items())[: len(v) // 2])
+
+
+def _cut_values(d):
+    """``(d, keys)``: ``d`` with its largest values that can be cut, cut one
+    step, and the keys of those values (none when no value can be cut). The
+    values at least half the size of the largest are cut together, so that
+    many values of a size take few steps."""
+    sizes = {key: size(value) for key, value in d.items() if _can_cut(value)}
+    if not sizes:
+        return d, []
+    largest = max(sizes.values())
+    keys = {key for key, length in sizes.items() if length * 2 >= largest}
+    return {key: _cut(v) if key in keys else v for key, v in d.items()}, keys
 
 
 def shrink(value, budget, totals=None):
-    """``(value, cuts)``: ``value`` (a dict) with its largest lists and
-    strings cut until its JSON fits in ``budget`` characters, or nothing is
-    left to cut. ``cuts`` maps each top-level key cut into to a note.
-    ``totals`` gives the full length of top-level values already cut (by
-    ``cap``), for the notes."""
-    value = json.loads(json.dumps(value, default=str))  # a copy we may cut
-    totals, lengths, cuts = totals or {}, {}, {}
+    """``(value, cuts)``: ``value`` (a dict) with its largest values cut until
+    its JSON fits in ``budget`` characters, or nothing is left to cut. Values
+    are cut before keys are left out, at every depth; ``value``'s own keys
+    always stay. ``cuts`` maps each top-level key cut into to a note, and is
+    empty when nothing was cut. ``totals`` gives the full length of top-level
+    values already cut (by ``cap``), for the notes."""
+    value = json.loads(json.dumps(value))  # a copy we may cut
+    totals = totals or {}
+    lengths = {
+        key: len(item)
+        for key, item in value.items()
+        if isinstance(item, (str, list, dict))
+    }
+    cut = set()
     while size(value) > budget:
-        path = _largest(value)
-        if not path:
+        value, keys = _cut_values(value)
+        if not keys:
             break
-        parent = value
-        for key in path[:-1]:
-            parent = parent[key]
-        node = parent[path[-1]]
-        top = path[0]
-        if len(path) == 1:
-            lengths.setdefault(top, totals.get(top, len(node)))
-        if isinstance(node, list):
-            parent[path[-1]] = node[: max(1, len(node) // 2)]
+        cut.update(keys)
+    cuts = {}
+    for key in (key for key in value if key in cut):
+        node = value[key]
+        total = totals.get(key, lengths.get(key))
+        if not isinstance(node, (str, list, dict)) or len(node) == lengths[key]:
+            cuts[key] = SHORTENED  # cut inside
+        elif isinstance(node, str):
+            cuts[key] = f"{len(node) - 1} of {total} characters shown"
+        elif isinstance(node, list):
+            cuts[key] = f"{len(node)} of {total} items shown"
         else:
-            parent[path[-1]] = _cut_string(node, len(node) // 2)
-        cuts[top] = None
-    for top in cuts:
-        node = value[top]
-        if top in lengths and isinstance(node, list):
-            cuts[top] = f"{len(node)} of {lengths[top]} items shown"
-        elif top in lengths and isinstance(node, str):
-            cuts[top] = f"{len(node) - 1} of {lengths[top]} characters shown"
-        else:
-            cuts[top] = SHORTENED
+            cuts[key] = f"{len(node)} of {total} keys shown"
     return value, cuts

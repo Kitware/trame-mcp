@@ -11,7 +11,7 @@ from trame.app import get_server
 
 from trame_mcp import MCP, MCPDisabledError
 from trame_mcp.core import may_serve_http_at_start
-from trame_mcp.objects import OBJECT_TOOLS
+from trame_mcp.tools import OBJECT_TOOLS
 
 LAUNCH_VARIABLES = ("TRAME_ARGS",)
 

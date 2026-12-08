@@ -75,7 +75,9 @@ from trame_mcp.protocol import (
     PROMPTS_GET,
     RESOURCES_READ,
     TOOLS_CALL,
+    check_id,
     check_request,
+    is_request,
     request_version,
 )
 
@@ -549,14 +551,15 @@ class MCPEndpoint:
             )
 
         protocol = self._mcp.protocol
-        is_request = (
-            isinstance(message, dict) and "method" in message and "id" in message
-        )
-        if is_request and (rejection := self._check_modern(request, message)):
-            return rejection
+        request_message = is_request(message)
+        if request_message:
+            if (error := check_id(message)) is not None:
+                return HTTPResponse(400, error)
+            if rejection := self._check_modern(request, message):
+                return rejection
         session = _connection(request, message)
-        stream = _event_stream(request) if is_request else None
-        if is_request:
+        stream = _event_stream(request) if request_message else None
+        if request_message:
             notify = stream.send if stream is not None else None
             handling = asyncio.ensure_future(
                 protocol.handle(message, session=session, notify=notify)
@@ -585,11 +588,20 @@ class MCPEndpoint:
             # Notification or client response: acknowledge without a body
             return HTTPResponse(202)
         if stream is not None and stream.begun:
-            await stream.send(response)
+            try:
+                await stream.send(response)
+            except ConnectionError:
+                logger.info(
+                    "MCP client disconnected before the response to its %s request "
+                    "%r was sent",
+                    message.get("method"),
+                    message.get("id"),
+                )
+                return HTTPResponse(499, reason="Client Closed Request", streamed=True)
             return HTTPResponse(200, streamed=True)
 
         headers = {}
-        if is_request and message["method"] == INITIALIZE and "result" in response:
+        if request_message and message["method"] == INITIALIZE and "result" in response:
             headers[SESSION_HEADER] = secrets.token_urlsafe(24)
         return HTTPResponse(200, response, headers)
 

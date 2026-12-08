@@ -4,12 +4,15 @@ import asyncio
 import base64
 import itertools
 import json
+import logging
+from pathlib import Path
 from typing import Annotated, Literal
 
 import pytest
 from trame.app import get_server
 
 from trame_mcp import Image, MCPDisabledError, MCPError, ToolError, __version__
+from trame_mcp.content import NotJSONError, to_json
 from trame_mcp.protocol import (
     INTERNAL_ERROR,
     INVALID_PARAMS,
@@ -288,6 +291,36 @@ async def test_malformed_requests(protocol):
 
 
 @pytest.mark.asyncio
+async def test_a_request_without_a_valid_id_is_not_run(mcp, protocol):
+    calls = []
+
+    @mcp.tool
+    def reset() -> str:
+        calls.append(1)
+        return "reset"
+
+    call = {"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "reset"}}
+    for rpc_id in (None, True, 1.5, [1], {"a": 1}):
+        message = call if rpc_id is None else {**call, "id": rpc_id}
+        for sent in (message, {**message, "id": None}):
+            response = await protocol.handle(sent)
+            assert response == {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {
+                    "code": INVALID_REQUEST,
+                    "message": "Invalid request: tools/call needs an id, a string "
+                    "or an integer",
+                },
+            }
+    assert calls == []
+    for rpc_id in (0, "a"):
+        response = await protocol.handle({**call, "id": rpc_id})
+        assert response["id"] == rpc_id
+    assert calls == [1, 1]
+
+
+@pytest.mark.asyncio
 async def test_unknown_method(protocol):
     response = await protocol.handle(rpc("bogus/method", rpc_id="a"))
     assert response == {
@@ -484,6 +517,101 @@ async def test_a_result_is_sent_once_unless_asked_twice(mcp):
     response = await mcp.protocol.handle(rpc("tools/call", {"name": "info"}))
     assert response["result"]["structuredContent"] == {"name": "Å", "sizes": [1, 2]}
 
+    @mcp.tool
+    def shape() -> dict:
+        return {"size": (3, 4), "tags": {"b", "a"}}
+
+    response = await mcp.protocol.handle(rpc("tools/call", {"name": "shape"}))
+    assert response["result"]["structuredContent"] == {
+        "size": [3, 4],
+        "tags": ["a", "b"],
+    }
+    json.dumps(response)  # as the transport sends it
+
+
+@pytest.mark.asyncio
+async def test_results_that_json_cannot_hold(mcp, caplog):
+    """The application converts what JSON cannot hold, as trame's state: the
+    tool ran, and the agent reads why its result is not there."""
+    calls = []
+
+    @mcp.tool
+    def locate() -> dict:
+        calls.append(1)
+        return {"name": "scan", "files": [Path("/data/a.vti")]}
+
+    @mcp.tool
+    def preview() -> dict:
+        return {"image": Image(b"png")}
+
+    @mcp.tool
+    def by_pair() -> dict:
+        return {(1, 2): "pair"}
+
+    @mcp.tool
+    def average() -> dict:
+        return {"mean": float("nan")}
+
+    @mcp.resource("app://config")
+    def config() -> dict:
+        return {"root": Path("/data")}
+
+    @mcp.prompt
+    def review() -> list:
+        return [{"role": "user", "content": {"type": "text", "text": Path("/x")}}]
+
+    with caplog.at_level(logging.ERROR, logger="trame_mcp.protocol"):
+        for structured in (False, True):
+            mcp.structured_content = structured
+            response = await call_tool(mcp, "locate")
+            assert response["result"]["isError"] is True
+            assert text_of(response) == (
+                "locate ran, but its result cannot be sent as JSON: PosixPath at "
+                "result.files[0]"
+            )
+        assert calls == [1, 1]
+        assert text_of(await call_tool(mcp, "preview")) == (
+            "preview ran, but its result cannot be sent as JSON: Image at "
+            "result.image (an Image is returned alone, or in a list with text)"
+        )
+        assert text_of(await call_tool(mcp, "by_pair")) == (
+            "by_pair ran, but its result cannot be sent as JSON: tuple at result "
+            "(a key)"
+        )
+        assert text_of(await call_tool(mcp, "average")) == (
+            "average ran, but its result cannot be sent as JSON: nan at result.mean "
+            "(JSON has no NaN or infinity)"
+        )
+        response = await mcp.protocol.handle(
+            rpc("resources/read", {"uri": "app://config"})
+        )
+        assert response["error"] == {
+            "code": INTERNAL_ERROR,
+            "message": "The resource app://config ran, but its result cannot be "
+            "sent as JSON: PosixPath at result.root",
+        }
+        response = await mcp.protocol.handle(rpc("prompts/get", {"name": "review"}))
+        assert response["error"]["message"] == (
+            "The prompt review ran, but its result cannot be sent as JSON: "
+            "PosixPath at result[0].content.text"
+        )
+    # Logged once each, as the application's bugs they are, with no traceback
+    errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert len(errors) == 7
+    assert all(r.exc_info is None for r in errors)
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_json_has_no_nan_or_infinity(value):
+    """Python's json writes them, but no JSON parser has to read them, and
+    JavaScript's refuses the whole message."""
+    with pytest.raises(NotJSONError) as error:
+        to_json({"range": [0.5, value]})
+    assert str(error.value) == (
+        f"{value} at result.range[1] (JSON has no NaN or infinity)"
+    )
+    assert to_json({"range": [0.5, 1e308, -0.0]}) == {"range": [0.5, 1e308, -0.0]}
+
 
 @pytest.mark.asyncio
 async def test_results_become_content(mcp):
@@ -507,8 +635,8 @@ async def test_results_become_content(mcp):
         return [1, 2.5, None]
 
     @mcp.tool
-    def mixed() -> dict:
-        return {"image": Image(png), "tags": {1}}
+    def tagged() -> dict:
+        return {"tags": {2, 1}, "size": (3, 4), 5: None}
 
     async def result(name):
         return (await call_tool(mcp, name))["result"]
@@ -526,9 +654,27 @@ async def test_results_become_content(mcp):
     assert await result("numbers") == {
         "content": [{"type": "text", "text": "[1,2.5,null]"}]
     }
-    assert (await result("mixed"))["content"][0]["text"] == (
-        '{"image":"<image image/png>","tags":"{1}"}'
+    # Tuples and sets are arrays, as their schemas say
+    assert (await result("tagged"))["content"][0]["text"] == (
+        '{"tags":[1,2],"size":[3,4],"5":null}'
     )
+
+
+def test_image_types_come_from_the_file_extension(tmp_path):
+    def image_type(file_name, **kwargs):
+        path = tmp_path / file_name
+        path.write_bytes(b"data")
+        return Image.from_file(path, **kwargs).mime_type
+
+    assert image_type("view.PNG") == "image/png"
+    assert image_type("view.jpg") == "image/jpeg"
+    assert image_type("view.webp") == "image/webp"
+    assert image_type("plot.svg") == "image/svg+xml"
+    assert image_type("scan.tif") == "image/tiff"
+    # Not an image type: the default
+    assert image_type("notes.txt") == "image/png"
+    assert image_type("raw") == "image/png"
+    assert image_type("raw", mime_type="image/x-raw") == "image/x-raw"
 
 
 @pytest.mark.asyncio
@@ -631,7 +777,7 @@ async def test_resources(protocol, mcp):
     assert await read("trame://info") == {
         "uri": "trame://info",
         "mimeType": "application/json",
-        "text": '{"name": "test"}',
+        "text": '{"name":"test"}',
     }
     assert await read("trame://logo") == {
         "uri": "trame://logo",
@@ -643,7 +789,7 @@ async def test_resources(protocol, mcp):
         "mimeType": "text/plain",
         "text": "# Readme",
     }
-    assert (await read("trame://sizes"))["text"] == "[1, 2]"
+    assert (await read("trame://sizes"))["text"] == "[1,2]"
 
     response = await protocol.handle(rpc("resources/read", {"uri": "trame://nope"}))
     assert response["error"]["code"] == INVALID_PARAMS

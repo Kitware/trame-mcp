@@ -179,11 +179,12 @@ def test_function_input_schema_none_default_is_nullable():
 def test_function_input_schema_leaves_out_defaults_json_cannot_hold():
     marker = object()
 
-    def fn(value: int = marker, items: tuple = (1, 2)):  # noqa: ARG001
+    def fn(value: int = marker, items: tuple = (1, 2), scale: float = float("nan")):  # noqa: ARG001
         return value
 
     properties = function_input_schema(fn)["properties"]
     assert properties["value"] == {"type": "integer"}
+    assert properties["scale"] == {"type": "number"}
     assert properties["items"] == {"type": "array", "default": (1, 2)}
 
 

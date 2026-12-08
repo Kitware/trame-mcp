@@ -1,4 +1,5 @@
-"""The objects agents reach, and the six tools that work on them.
+"""The object layer: the objects agents reach, and how they are read,
+written and called.
 
 Objects are:
 
@@ -10,14 +11,14 @@ Objects are:
 - the ``state`` object, whose properties are the state keys the
   application exposes (``state.mcp_expose()``).
 
-``object_list``, ``object_types``, ``object_get``, ``object_update``,
-``object_call`` and ``object_batch`` serve all objects, so the tool list
-never changes as objects come and go.
+:class:`ObjectLayer` says which objects agents reach and whether they may
+write them, reads and writes them, calls their methods, and shapes replies to
+the response budget. The object tools (:mod:`trame_mcp.tools`) serve agents
+through it.
 """
 
 from __future__ import annotations
 
-import asyncio
 import inspect
 import json
 import logging
@@ -25,11 +26,9 @@ import re
 import weakref
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Annotated, Literal
 
 from trame_mcp import budget, progress, typeinfo
-from trame_mcp.permissions import PermissionDeniedError
-from trame_mcp.protocol import READ_ONLY_HINT
+from trame_mcp.content import NotJSONError, is_json_scalar, json_key, to_json
 from trame_mcp.schema import (
     ToolError,
     ValidationError,
@@ -59,87 +58,18 @@ from trame_mcp.typeinfo import (
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["OBJECT_TOOLS", "BatchError", "NotFoundError", "ObjectLayer", "StateObject"]
+__all__ = ["BatchScope", "NotFoundError", "ObjectLayer", "StateObject"]
 
-OBJECT_TOOLS = (
-    "object_list",
-    "object_types",
-    "object_get",
-    "object_update",
-    "object_call",
-    "object_batch",
-)
 STATE_NAME = "state"
 NAME = re.compile(r"^[A-Za-z_]")
-# A batch step value starting with it refers to an earlier step ("@name");
-# doubled, it is a literal one ("@@")
-REFERENCE = "@"
-_ESCAPED_REFERENCE = REFERENCE * 2
-MAX_DEPTH = 10
 # Objects the connection instructions name
 MAX_LISTED = 20
-# The object tools' parameters, as their input schemas say
-Target = Annotated[str, "Object name or id"]
-Depth = Annotated[int, {"minimum": 1, "maximum": MAX_DEPTH}]
-Offset = Annotated[int, {"minimum": 0}]
-TypeNames = Annotated[
-    list[str] | None,
-    'Types ("Viewer") or members ("Viewer.reset")',
-]
 
-LIST_DESCRIPTION = """\
-List the objects this app names, as {"objects": {name: {"type", "read_only"?, \
-"description"?}}}. "description" says what the object is for; "type" is null \
-while the name holds nothing. The objects they refer to are reached by id, as \
-object_get shows them. When "more" is present, it gives the call that lists \
-the next ones."""
-
-TYPES_DESCRIPTION = """\
-Describe the types of this app's objects. Without `type_names`, it returns an \
-index of the types; with them, types in full ("Viewer") or single members \
-("Viewer.set_view_up"). A subclass lists what it adds, under "extends", unless \
-`include_inherited`; false marks what it lacks. \
-{"object": "T"} is a value holding an object of type T: read as a reference, \
-returned by a method as object_get shows it, written by its id."""
-
-GET_DESCRIPTION = """\
-Read an object. `target` is an object name or id. \
-The reply is {"result", "objects"}: "result" refers to what was read, and \
-"objects" holds each object read, by id, once, as {"type", "values"}. A \
-reference is {"id"}, and {"id", "type"} for an object not read here. `depth` \
-reads objects up to that many references away. `properties` reads only those, \
-in full. What is cut short is listed under "more", with the call that reads \
-the rest."""
-
-UPDATE_DESCRIPTION = """\
-Write properties of an object: `values` maps property names to values \
-(objects by id), as object_get reads them. Every value is checked before any \
-is applied."""
-
-CALL_DESCRIPTION = """\
-Call a method of an object. `args` maps parameter names to values (objects by \
-id or name). A result holding objects comes back as object_get shows it."""
-
-BATCH_DESCRIPTION = """\
-Run steps in order, in one call: {"new": "<Type>", "args", "as"} builds an \
-object; {"call": target, "method", "args", "as"}; {"update": target, "values"}. \
-"@name" is the result of the step named so ("@name.prop.0" follows properties \
-and indexes, "@@" is a literal "@"). Steps are checked before any runs; the \
-first failure stops the batch and earlier steps stay applied. An object built \
-and never attached is dropped, listed in "unattached". Objects are read as \
-object_get does; with `results` "links", only their references to others."""
-
-_STEP_KEYS = {
-    "new": ("new", "args", "as"),
-    "call": ("call", "method", "args", "as"),
-    "update": ("update", "values"),
-}
-_STEP_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 _HIDDEN = object()
 
 
-async def _settle(obj):
+async def settle(obj):
     """Wait for the work a change started, such as the watchers trame-dataclass runs
     in a task. Without this, the reply and the agent's next read would not reflect
     what that work derives."""
@@ -265,11 +195,6 @@ class _Entry:
         return self.source_type == SourceType.WEAK and self._value() is None
 
 
-def _names_step(value: str) -> bool:
-    """Whether a batch step value refers to an earlier step's result."""
-    return value.startswith(REFERENCE) and not value.startswith(_ESCAPED_REFERENCE)
-
-
 @dataclass
 class Graph:
     """What agents reach now.
@@ -294,23 +219,25 @@ class _Read:
     errors: dict
 
 
-class _Scope:
+class BatchScope:
     """What one ``object_batch`` holds: the results named with ``as``, and
-    the models its ``new`` steps built (held until it ends)."""
+    the objects its steps built or returned, which later steps reach (held
+    until it ends)."""
 
     def __init__(self):
         self.names = {}
         self.built = {}  # _id -> model
+        # (object, writable): writable when the method's target was
+        self.returned = []
+
+    def roots(self):
+        """``(object, writable)`` for each object the steps built or returned."""
+        return [*((obj, True) for obj in self.built.values()), *self.returned]
 
 
 class NotFoundError(ToolError, LookupError):
     """An object, type, member or property the agent named does not exist. The
     message lists what does exist."""
-
-
-class BatchError(ToolError):
-    """An ``object_batch`` step failed. The message says which one, why, and what the
-    steps before it returned."""
 
 
 class ObjectLayer:
@@ -420,7 +347,28 @@ class ObjectLayer:
     def _read(self, obj, prop):
         if prop.origin == Origin.STATE:
             return self._mcp.server.state[prop.name]
-        return getattr(obj, prop.name)
+        value = getattr(obj, prop.name)
+        encode = getattr(type(obj), "_mcp_encode_field", None)
+        if prop.origin == Origin.FIELD and encode is not None:
+            value = encode(prop.name, value)  # as the model's client gets it
+        return value
+
+    def _written(self, cls, prop, value, path, resolve):
+        """``value``, validated JSON that an agent gives ``prop`` of ``cls``, as
+        the property takes it: in the shape its type declares, with objects for
+        their ids, and decoded by the model for a field, as its client's
+        values are."""
+        value = from_json(
+            value, prop.type_def, resolve if prop.reference else None, path
+        )
+        decode = getattr(cls, "_mcp_decode_field", None)
+        if prop.origin != Origin.FIELD or decode is None:
+            return value
+        try:
+            return decode(prop.name, value)
+        except Exception as e:
+            msg = f"{path}: {error_text(e)}"
+            raise ValidationError(msg) from None
 
     def _readable(self, info):
         """``{name: Property}`` of the properties agents may read now: those
@@ -470,7 +418,7 @@ class ObjectLayer:
                 names.setdefault(value._id, []).append(name)
                 roots.append((value, not read_only))
         if scope is not None:
-            roots.extend((obj, True) for obj in scope.built.values())
+            roots.extend(scope.roots())
 
         objects = {}
         for writable in (True, False):
@@ -606,6 +554,20 @@ class ObjectLayer:
         def call_target(obj_id):
             return target if target and reads[obj_id].obj is value else obj_id
 
+        # What a call returned that no name reaches: its id works in this reply
+        # only. A batch lists its own, since its steps reach them.
+        unattached = (
+            []
+            if spread
+            else [
+                {"id": obj_id}
+                for obj_id, found in reads.items()
+                if found.distance == 0
+                and found.obj is not self.state
+                and graph.objects.get(obj_id, (None,))[0] is not found.obj
+            ]
+        )
+
         def build(count):
             read = set(order[:count])
             more = {}
@@ -631,6 +593,8 @@ class ObjectLayer:
             reply = {"result": None if result is _HIDDEN else result}
             if objects:
                 reply["objects"] = objects
+            if unattached:
+                reply["unattached"] = unattached
             if more:
                 reply["more"] = more
             return reply
@@ -728,9 +692,10 @@ class ObjectLayer:
                 errors[prop.name] = error_text(e)
         return _Read(obj, writable, distance, raw, errors)
 
-    def _encode(self, value, graph, reads, read):
+    def _encode(self, value, graph, reads, read, path="result"):
         """``value`` as JSON: objects as references, those agents cannot
-        reach left out (``_HIDDEN``)."""
+        reach left out (``_HIDDEN``), tuples and sets as arrays. Anything else
+        JSON cannot hold raises :class:`NotJSONError`, naming its ``path``."""
         if value is self.state or is_object(value):
             if value._id in read:
                 return {"id": value._id}
@@ -741,26 +706,24 @@ class ObjectLayer:
             ):
                 return {"id": value._id, "type": self._type(value)}
             return _HIDDEN
-        if isinstance(value, (list, tuple, set, frozenset)):
-            items = [self._encode(v, graph, reads, read) for v in value]
-            items = [v for v in items if v is not _HIDDEN]
-            if isinstance(value, (set, frozenset)):
-                return sorted(items, key=str)
-            return items
+        if isinstance(value, (list, tuple)):
+            items = [
+                self._encode(v, graph, reads, read, f"{path}[{i}]")
+                for i, v in enumerate(value)
+            ]
+            return [v for v in items if v is not _HIDDEN]
+        if isinstance(value, (set, frozenset)):
+            items = [self._encode(v, graph, reads, read, f"{path}[]") for v in value]
+            return sorted((v for v in items if v is not _HIDDEN), key=str)
         if isinstance(value, dict):
             items = {
-                str(k): self._encode(v, graph, reads, read) for k, v in value.items()
+                json_key(k, path): self._encode(v, graph, reads, read, f"{path}.{k}")
+                for k, v in value.items()
             }
             return {k: v for k, v in items.items() if v is not _HIDDEN}
-        if value is None or isinstance(value, (str, int, float, bool)):
+        if is_json_scalar(value):
             return value
-        tolist = getattr(value, "tolist", None)  # numpy and friends
-        if callable(tolist):
-            try:
-                return self._encode(tolist(), graph, reads, read)
-            except Exception:
-                pass
-        return str(value)
+        raise NotJSONError(value, path)
 
     def _entry(self, found, graph, reads, read, call, links, requested):
         """``(entry, more)``: an object read, as ``objects`` lists it, with its
@@ -768,9 +731,13 @@ class ObjectLayer:
         depth)``, used in the calls that notes suggest."""
         obj = found.obj
         target, depth = call
-        values, more = {}, {}
+        values, more, errors = {}, {}, dict(found.errors)
         for name, raw in found.raw.items():
-            rendered = self._encode(raw, graph, reads, read)
+            try:
+                rendered = self._encode(raw, graph, reads, read, name)
+            except NotJSONError as e:
+                errors[name] = f"cannot be sent as JSON: {e}"
+                continue
             rendered = None if rendered is _HIDDEN else rendered
             if links and not _holds_references(rendered):
                 continue
@@ -785,8 +752,8 @@ class ObjectLayer:
             entry["names"] = graph.names[obj._id]
         if values:
             entry["values"] = values
-        if found.errors:
-            entry["errors"] = found.errors
+        if errors:
+            entry["errors"] = errors
         if not found.writable:
             entry["read_only"] = True
         return entry, more
@@ -806,7 +773,7 @@ class ObjectLayer:
             if reply["result"] is None and not reply.get("objects"):
                 return None
             return reply
-        return self._fit_result(value)
+        return self._fit_result(to_json(value))
 
     # -------------------------------------------------------------------------
     # Response budget
@@ -864,14 +831,15 @@ class ObjectLayer:
         if budget.size(value) <= room:
             return value
         wrapped, cuts = budget.shrink({"result": value}, room - 120)
-        note = cuts.get("result", budget.SHORTENED)
+        if not cuts:  # nothing in it can be cut
+            return value
         return {
             "result": wrapped["result"],
-            "more": f"{note} to fit the response budget",
+            "more": f"{cuts['result']} to fit the response budget",
         }
 
     # -------------------------------------------------------------------------
-    # object_list and object_types
+    # Types, as agents see them
     # -------------------------------------------------------------------------
 
     def _catalog(self, graph):
@@ -994,127 +962,13 @@ class ObjectLayer:
                 item["read_only"] = True
             about = self._entries[name].description
             if about and short:
-                about = _first_sentence(about)
+                about = first_sentence(about)
             if about:
                 item["description"] = about
             named[name] = item
         if self.state:
             named[STATE_NAME] = {"type": STATE_TYPE}
         return named
-
-    def list_objects(self, offset: Offset = 0):
-        items = list(self._named(self._graph()).items())
-        start = offset
-        # As many as fit, one at least, with room for the note
-        room = self._budget() - 200
-        used, end = budget.size({"objects": {}}), start
-        while end < len(items):
-            name, item = items[end]
-            used += budget.size({name: item})
-            if used > room and end > start:
-                break
-            end += 1
-        result = {"objects": dict(items[start:end])}
-        if end < len(items):
-            result["more"] = {
-                "objects": (
-                    f"{start + 1}-{end} of {len(items)} listed to fit the response "
-                    f"budget; object_list(offset={end}) lists the next ones"
-                )
-            }
-        return result
-
-    def types(self, type_names: TypeNames = None, include_inherited: bool = False):
-        graph = self._graph()
-        catalog = self._catalog(graph)
-        if type_names is None:
-            rendered = self._rendered(catalog, include_inherited)
-            index = {name: _index_entry(e) for name, e in rendered.items()}
-            return self._fit_index({"types": index})
-
-        known = {**typeinfo.type_names()[1], **dict.fromkeys(catalog)}
-        wanted, members, unknown = [], [], []
-        for raw in dict.fromkeys(type_names):
-            if raw in known:
-                wanted.append(raw)
-            else:
-                owner, _, member = raw.rpartition(".")
-                if owner in known and member:
-                    members.append((owner, member))
-                else:
-                    unknown.append(raw)
-
-        def info_of(name):
-            return catalog.get(name) or type_info(typeinfo.type_names()[1][name])
-
-        found, missing = [], []
-        for owner, member in members:
-            entry = self._render(info_of(owner))
-            section = next(
-                (k for k in ("properties", "methods") if member in entry[k]), None
-            )
-            if section is not None:
-                found.append((owner, section, member, entry[section][member]))
-            elif member == "constructor" and "constructor" in entry:
-                found.append((owner, None, member, entry["constructor"]))
-            else:
-                missing.append(f"{owner}.{member}")
-        # Every name that is wrong, in one reply
-        problems = []
-        if unknown:
-            problems.append(
-                f"Unknown types or members: {', '.join(unknown)}. Types: "
-                f"{', '.join(catalog)}; object_types() lists them."
-            )
-        if missing:
-            problems.append(
-                f"No member {', '.join(missing)}; object_types([type]) lists a "
-                f"type's properties and methods."
-            )
-        if problems:
-            raise NotFoundError(" ".join(problems))
-
-        selected = {name: info_of(name) for name in dict.fromkeys(wanted)}
-        rendered = self._rendered(selected, include_inherited) if selected else {}
-        for owner, section, member, value in found:
-            if section is None:
-                rendered.setdefault(owner, {})[member] = value
-            else:
-                rendered.setdefault(owner, {}).setdefault(section, {})[member] = value
-        result = {"types": rendered}
-        if budget.size(result) > self._budget():
-            types, cuts = budget.shrink(rendered, self._budget() - 200)
-            result = {"types": types}
-            if cuts:
-                result["more"] = dict.fromkeys(
-                    cuts,
-                    "shortened to fit the response budget; describe fewer types per call",
-                )
-        return result
-
-    def _fit_index(self, result):
-        room = self._budget()
-        if budget.size(result) <= room:
-            return result
-        for entry in result["types"].values():
-            entry.pop("properties", None)
-            entry.pop("methods", None)
-        note = (
-            'member names left out to fit the response budget; object_types(["Type"]) '
-            "for a type's members"
-        )
-        if budget.size(result) > room:
-            types = list(result["types"].items())
-            keep = len(types)
-            while keep > 1 and budget.size(dict(types[:keep])) > room - 200:
-                keep //= 2
-            result["types"] = dict(types[:keep])
-            note = (
-                f"{keep} of {len(types)} types shown, member names left out, to fit "
-                f'the response budget; object_types(["Type"]) for one type'
-            )
-        result["more"] = {"types": note}
-        return result
 
     def describe_class(self, cls):
         """What agents see of ``cls`` now (``server.mcp.describe(cls)``)."""
@@ -1126,39 +980,8 @@ class ObjectLayer:
         return self._render(info)
 
     # -------------------------------------------------------------------------
-    # object_get
+    # Writing, calling and building, for the object tools
     # -------------------------------------------------------------------------
-
-    def get(
-        self, target: Target, properties: list[str] | None = None, depth: Depth = 1
-    ):
-        graph = self._graph()
-        value, writable = self._object(target, graph)
-        if properties is not None:
-            visible = list(self._readable(self._info(value)))
-            unknown = [p for p in properties if p not in visible]
-            if unknown:
-                msg = (
-                    f"{self._label(value)} has no properties {unknown}; its properties: "
-                    f"{', '.join(visible)}"
-                )
-                raise NotFoundError(msg)
-        return self._reply(
-            value,
-            graph,
-            depth,
-            target=target,
-            writable=writable,
-            properties=properties,
-        )
-
-    # -------------------------------------------------------------------------
-    # object_update
-    # -------------------------------------------------------------------------
-
-    async def update(self, target: Target, values: dict):
-        obj, writable = self._object(target, self._graph())
-        return await self._apply_update(obj, writable, values)
 
     async def _apply_update(self, obj, writable, values, scope=None):
         label = self._label(obj)
@@ -1209,11 +1032,8 @@ class ObjectLayer:
         for name, value in values.items():
             prop = props[name]
             try:
-                converted[name] = from_json(
-                    validate(value, prop.schema, name),
-                    prop.type_def,
-                    resolve if prop.reference else None,
-                    name,
+                converted[name] = self._written(
+                    type(obj), prop, validate(value, prop.schema, name), name, resolve
                 )
             except (ValidationError, PermissionError) as e:
                 errors.append(str(e))
@@ -1243,12 +1063,8 @@ class ObjectLayer:
                     msg = f"Setting {label}.{name} failed: {error_text(e)}{done}"
                     raise ToolError(msg) from e
                 applied.append(name)
-        await _settle(obj)
+        await settle(obj)
         return {"id": obj._id, "updated": list(converted)}
-
-    # -------------------------------------------------------------------------
-    # object_call
-    # -------------------------------------------------------------------------
 
     def _method(self, obj, writable, method, target):
         info = self._info(obj)
@@ -1271,21 +1087,10 @@ class ObjectLayer:
         permissions.require(*found.requires, what=f"{self._type(obj)}.{found.name}")
         return found
 
-    async def call(self, target: Target, method: str, args: dict | None = None):
-        # object_call skips the protocol's lock: the method's own concurrent
-        # option decides, so it is looked up first, then again under the
-        # lock, where the objects are as earlier calls left them.
-        obj, writable = self._object(target, self._graph())
-        found = self._method(obj, writable, method, target)
-        async with self._mcp.protocol.locked(found.concurrent):
-            obj, writable = self._object(target, self._graph())
-            found = self._method(obj, writable, method, target)
-            _, encoded = await self._invoke(obj, found, args, "args")
-        return encoded
-
-    async def _invoke(self, obj, method, args, label, scope=None):
+    async def _invoke(self, obj, method, args, label, scope=None, writable=True):
         """Call an exposed method: bind, resolve object ids, run, settle, and
-        encode what it returns."""
+        encode what it returns. In a batch (``scope``), the objects it returns
+        are reached by the later steps, writable if ``obj`` is."""
         fn = getattr(obj, method.attr)
         schema = function_input_schema(fn, ref=reference_schema)
         try:
@@ -1299,12 +1104,20 @@ class ObjectLayer:
         result = fn(**progress.inject(fn, args))
         if inspect.isawaitable(result):
             result = await result
-        await _settle(obj)
-        return result, self._encode_result(result, self._graph(scope))
-
-    # -------------------------------------------------------------------------
-    # object_batch
-    # -------------------------------------------------------------------------
+        await settle(obj)
+        if scope is not None:
+            scope.returned.extend(
+                (found, writable) for found in _objects_within(result, self._is_object)
+            )
+        try:
+            return result, self._encode_result(result, self._graph(scope))
+        except NotJSONError as e:
+            msg = (
+                f"{self._type(obj)}.{method.name} ran, but its result cannot be sent "
+                f"as JSON: {e}"
+            )
+            logger.error(msg)
+            raise ToolError(msg) from None
 
     def _constructor_schema(self, info):
         constructor = info.constructor
@@ -1324,340 +1137,19 @@ class ObjectLayer:
             "additionalProperties": False,
         }
 
-    def _constructible(self, graph):
-        """Types with a constructor, by name."""
-        return {
-            name: info
-            for name, info in self._catalog(graph).items()
-            if info.constructor is not None
-        }
-
-    @staticmethod
-    def _references(value):
-        """Every "@..." reference string inside a step value."""
-        if isinstance(value, str):
-            if _names_step(value):
-                yield value
-        elif isinstance(value, list):
-            for item in value:
-                yield from ObjectLayer._references(item)
-        elif isinstance(value, dict):
-            for item in value.values():
-                yield from ObjectLayer._references(item)
-
-    def _check_steps(self, steps):
-        """Validate every step before any runs, and return the types that can
-        be built."""
-
-        def fail(message):
-            msg = f"Nothing was applied: {message}"
-            raise ValidationError(msg)
-
-        graph = self._graph()
-        constructible = None
-        defined = set()
-        built = {}  # "as" name of a new step -> its TypeInfo
-        for index, step in enumerate(steps):
-            path = f"steps[{index}]"
-            step_types = [step_type for step_type in _STEP_KEYS if step_type in step]
-            if len(step_types) != 1:
-                fail(f"{path}: a step has exactly one of 'new', 'call' or 'update'")
-            step_type = step_types[0]
-            unexpected = sorted(set(step) - set(_STEP_KEYS[step_type]))
-            if unexpected:
-                fail(
-                    f"{path}: unexpected {unexpected}; {step_type} steps take "
-                    f"{list(_STEP_KEYS[step_type])}"
-                )
-            if not isinstance(step[step_type], str) or not step[step_type]:
-                fail(f"{path}.{step_type}: expected a non-empty string")
-            if step_type == "call" and (
-                not isinstance(step.get("method"), str) or not step["method"]
-            ):
-                fail(f"{path}: a call step needs 'method'")
-            if step_type == "update" and not isinstance(step.get("values"), dict):
-                fail(
-                    f"{path}: an update step needs 'values', an object of property values"
-                )
-            if step.get("args") is not None and not isinstance(step["args"], dict):
-                fail(f"{path}.args: expected an object")
-            if step_type == "new":
-                if constructible is None:
-                    constructible = self._constructible(graph)
-                name = step["new"]
-                if name not in constructible:
-                    fail(
-                        f"{path}: no type {json.dumps(name)} can be built; types with a "
-                        f"constructor: {', '.join(constructible) or 'none'}"
-                    )
-                info = constructible[name]
-                self._check_permissions(
-                    info.constructor.requires, f"{path} (new {name})"
-                )
-                if "as" in step:
-                    built[step["as"]] = info
-                checked = [step.get("args")]
-            else:
-                checked = [step[step_type], step.get("args"), step.get("values")]
-                info = self._info_before_run(step[step_type], built, graph)
-                if info is not None and step_type == "call":
-                    method = info.methods.get(step["method"])
-                    if method is not None:
-                        what = f"{path} (call {step['method']} on {step[step_type]})"
-                        self._check_permissions(method.requires, what)
-                if info is not None and step_type == "update":
-                    for prop_name in step["values"]:
-                        prop = info.properties.get(prop_name)
-                        if prop is not None:
-                            what = f"{path} (update {prop_name} on {step[step_type]})"
-                            self._check_permissions(
-                                prop.requires + prop.set_requires, what
-                            )
-            for reference in self._references(checked):
-                if reference[1:].split(".")[0] not in defined:
-                    fail(
-                        f'{path}: {reference!r} names no earlier step (give that step "as")'
-                    )
-            if "as" in step:
-                name = step["as"]
-                if not isinstance(name, str) or not _STEP_NAME.match(name):
-                    fail(
-                        f"{path}.as: expected a name of letters, digits and underscores"
-                    )
-                if name in defined:
-                    fail(f"{path}.as: {name!r} already names an earlier step")
-                defined.add(name)
-        return constructible or {}
-
-    def _check_permissions(self, requires, what):
-        try:
-            self._mcp.permissions.require(*requires, what=what)
-        except PermissionDeniedError as e:
-            msg = f"Nothing was applied: {e}"
-            raise PermissionDeniedError(msg) from None
-
-    def _info_before_run(self, target, built, graph):
-        """The type of a step's target when it is known before the batch
-        runs: an object reachable now, or "@name" of a new step."""
-        if _names_step(target):
-            return built.get(target.removeprefix(REFERENCE))
-        try:
-            obj, _ = self._object(target.removeprefix(REFERENCE), graph)
-        except LookupError:
-            return None
-        return self._info(obj)
-
-    def _follow(self, reference, scope, path):
-        """The value an "@name.seg..." reference stands for."""
-        name, *segments = reference.removeprefix(REFERENCE).split(".")
-        value = scope.names[name]
-        walked = f"{REFERENCE}{name}"
-        for segment in segments:
-            if is_object(value) or value is self.state:
-                prop = self._readable(self._info(value)).get(segment)
-                if prop is None:
-                    msg = (
-                        f"{path}: {walked} (type {self._type(value)}) has no "
-                        f"property {segment!r}"
-                    )
-                    raise NotFoundError(msg)
-                value = self._read(value, prop)
-                if prop.reference:  # as object_get shows it: objects only
-                    if isinstance(value, (list, tuple)):
-                        value = [
-                            v for v in value if not is_object(v) or self._is_object(v)
-                        ]
-                    elif is_object(value) and not self._is_object(value):
-                        value = None
-            elif isinstance(value, dict):
-                if segment not in value:
-                    msg = f"{path}: {walked} has no key {segment!r}"
-                    raise NotFoundError(msg)
-                value = value[segment]
-            elif isinstance(value, (list, tuple)):
-                try:
-                    value = value[int(segment)]
-                except (ValueError, IndexError):
-                    msg = (
-                        f"{path}: {walked} has {len(value)} items, no index {segment!r}"
-                    )
-                    raise NotFoundError(msg) from None
-            else:
-                type_name = "null" if value is None else type(value).__name__
-                msg = f"{path}: {walked} is {type_name}, which has no {segment!r}"
-                raise NotFoundError(msg)
-            walked = f"{walked}.{segment}"
-        return value
-
-    def _substitute(self, value, scope, path, ids=True):
-        """``value`` with its references resolved. With ``ids``, objects become their
-        ids, since arguments travel as JSON."""
-        if isinstance(value, str):
-            if value.startswith(_ESCAPED_REFERENCE):
-                return value.removeprefix(REFERENCE)
-            if value.startswith(REFERENCE):
-                value = self._follow(value, scope, path)
-                return self._as_ids(value) if ids else value
-            return value
-        if isinstance(value, list):
-            return [
-                self._substitute(v, scope, f"{path}[{i}]", ids)
-                for i, v in enumerate(value)
-            ]
-        if isinstance(value, dict):
-            return {
-                k: self._substitute(v, scope, f"{path}.{k}", ids)
-                for k, v in value.items()
-            }
-        return value
-
-    def _as_ids(self, value):
-        if is_object(value) or value is self.state:
-            return value._id
-        if isinstance(value, (list, tuple)):
-            return [self._as_ids(v) for v in value]
-        if isinstance(value, dict):
-            return {k: self._as_ids(v) for k, v in value.items()}
-        return value
-
-    def _target(self, target, scope, path):
-        """``(object, writable)`` for a step's target: a name, an id, or a
-        reference to an object."""
-        target = self._substitute(target, scope, path, ids=False)
-        graph = self._graph(scope)
-        if is_object(target) or target is self.state:
-            found = graph.objects.get(target._id)
-            if found is None or found[0] is not target:
-                msg = f"{path}: {self._label(target)} is not reachable"
-                raise NotFoundError(msg)
-            return found
-        if not isinstance(target, str):
-            msg = f"{path}: the target is {type(target).__name__}, not an object"
-            raise NotFoundError(msg)
-        return self._object(target, graph)
-
-    async def _build(self, info, args, scope, label):
-        cls, constructor = info.cls, info.constructor
-        self._mcp.permissions.require(
-            *constructor.requires, what=f"{type_name(cls)} constructor"
-        )
-        schema = self._constructor_schema(info)
-        if constructor.attr is None:
-            values = validate(args or {}, schema, label)
-            resolve = self._resolver(scope, read_only=False)
-            for name, given in values.items():
-                prop = info.properties[name]
-                values[name] = from_json(
-                    given,
-                    prop.type_def,
-                    resolve if prop.reference else None,
-                    f"{label}.{name}",
-                )
-            instance = cls(self._mcp.server, **values)
-        else:
-            fn = getattr(cls, constructor.attr)
-            args = bind_arguments(fn, args, schema, label=label, positional=(None,))
-            args = self.resolve_arguments(fn, args, scope=scope, label=label)
-            instance = fn(self._mcp.server, **args)
-            if inspect.isawaitable(instance):
-                instance = await instance
-        if not isinstance(instance, cls):
-            msg = (
-                f"{cls.__name__}.{constructor.attr} returned an object of type "
-                f"{type(instance).__name__}, not {cls.__name__}"
-            )
-            raise TypeError(msg)
-        scope.built[instance._id] = instance
-        await _settle(instance)
-        return instance
-
-    async def _run_step(self, step_type, step, scope, path, constructible):
-        """Run one step and return its result, which the step's ``as`` can name."""
-        if step_type == "new":
-            info = constructible[step["new"]]
-            label = f"{path}.args"
-            args = self._substitute(step.get("args"), scope, label)
-            return await self._build(info, args, scope, label)
-
-        obj, writable = self._target(step[step_type], scope, f"{path}.{step_type}")
-        if step_type == "update":
-            values = self._substitute(step["values"], scope, f"{path}.values")
-            return await self._apply_update(obj, writable, values, scope)
-        method = self._method(obj, writable, step["method"], step[step_type])
-        args = self._substitute(step.get("args"), scope, f"{path}.args")
-        raw, _ = await self._invoke(obj, method, args, f"{path}.args", scope)
-        return raw
-
-    async def batch(
-        self, steps: list[dict], results: Literal["links", "full"] = "links"
-    ):
-        links = results == "links"
-        constructible = self._check_steps(steps)
-        scope = _Scope()
-        step_results = []
-        # Progress counts steps, and a method's own reports count within its step
-        reporter = progress.current()
-        for index, step in enumerate(steps):
-            if index:
-                await asyncio.sleep(0)  # a cancel lands between steps
-            step_type = next(k for k in _STEP_KEYS if k in step)
-            path = f"steps[{index}]"
-            try:
-                with progress.reporting(progress.batch_step(index, len(steps))):
-                    raw = await self._run_step(
-                        step_type, step, scope, path, constructible
-                    )
-            except Exception as e:
-                applied = None
-                if step_results:
-                    applied = self._reply(
-                        {"results": step_results},
-                        self._graph(scope),
-                        links=links,
-                        spread=True,
-                    )
-                failure = _batch_failure(index, step_type, step, e, applied)
-                raise BatchError(failure) from e
-            step_results.append(raw)
-            if "as" in step:
-                scope.names[step["as"]] = raw
-            if reporter is not None:
-                await reporter(index + 1, total=len(steps))
-        graph = self._graph()
-        unattached = [
-            instance
-            for instance in scope.built.values()
-            if instance._id not in graph.objects
-        ]
-        result = {"results": step_results}
-        if unattached:
-            result["unattached"] = unattached
-        # Objects as they are once every step ran, each read once
-        reply = self._reply(result, self._graph(scope), links=links, spread=True)
-        for key in ("results", "unattached"):
-            if key in reply.get("more", {}):
-                reply["more"][key] += "; run fewer steps per batch"
-        return reply
-
     # -------------------------------------------------------------------------
     # Registration, instructions, audit
     # -------------------------------------------------------------------------
 
     def _ensure_tools(self):
+        """Add the object tools, once an object is exposed."""
         if self._registered:
             return
         self._registered = True
+        # The tools are built on this module
+        from trame_mcp.tools import register  # noqa: PLC0415
 
-        add = self._mcp._add_builtin_tool
-        read = {READ_ONLY_HINT: True}
-        add(self.list_objects, "object_list", LIST_DESCRIPTION, read)
-        add(self.types, "object_types", TYPES_DESCRIPTION, read)
-        add(self.get, "object_get", GET_DESCRIPTION, read)
-        add(self.update, "object_update", UPDATE_DESCRIPTION, {"idempotentHint": True})
-        # call() takes the lock itself, so that each method's option decides
-        add(self.call, "object_call", CALL_DESCRIPTION, concurrent=True)
-        # The whole batch holds the call lock, once
-        add(self.batch, "object_batch", BATCH_DESCRIPTION)
+        register(self._mcp, self)
 
     def instructions(self):
         """The lines the connection instructions give about the objects."""
@@ -1764,7 +1256,7 @@ _SENTENCE_END = re.compile(r"[.!?](?=\s+[A-Z`(\"']|\s*$)")
 MAX_ABOUT = 200
 
 
-def _first_sentence(text):
+def first_sentence(text):
     text = " ".join((text or "").split())
     match = _SENTENCE_END.search(text)
     sentence = text[: match.end()] if match else text
@@ -1787,55 +1279,9 @@ def _extending(entry, base_name, base):
     return delta
 
 
-def _index_entry(entry):
-    """A type as the index lists it: what it extends, the first sentence of its
-    description, its own property and method names, those of its base that it
-    lacks, and its constructor (False when it lost the base's)."""
-    index, lacks = {}, []
-    about = _first_sentence(entry.get("description"))
-    if about:
-        index["about"] = about
-    for key in ("properties", "methods"):
-        names = [k for k, v in entry.get(key, {}).items() if v is not False]
-        lacks.extend(k for k, v in entry.get(key, {}).items() if v is False)
-        if names:
-            index[key] = names
-    if lacks:
-        index["lacks"] = lacks
-    if "constructor" in entry:
-        index["constructor"] = entry["constructor"] is not False
-    if "extends" in entry:
-        index["extends"] = entry["extends"]
-    return index
-
-
 # -----------------------------------------------------------------------------
 # object_batch's results
 # -----------------------------------------------------------------------------
-
-
-def _batch_failure(index, step_type, step, error, results):
-    if not isinstance(error, (ValueError, LookupError, PermissionError)):
-        logger.error("object_batch step %d raised", index, exc_info=error)
-    reason = error_text(error)
-    if step_type == "new":
-        what = f"new {step['new']}"
-    elif step_type == "call":
-        what = f"call {step['method']} on {step['call']}"
-    else:
-        what = f"update {step['update']}"
-    message = f"steps[{index}] ({what}) failed: {reason}"
-    if not results:  # the first step: its own error says what it did
-        return message
-    if not message.endswith("."):
-        message += "."
-    applied = json.dumps(results, default=repr)
-    if index == 1:
-        return f"{message} Step 0 stays applied (no rollback); its result: {applied}"
-    return (
-        f"{message} Steps 0-{index - 1} stay applied (no rollback); "
-        f"their results: {applied}"
-    )
 
 
 def _is_reference(value) -> bool:
