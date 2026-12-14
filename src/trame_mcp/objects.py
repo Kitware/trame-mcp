@@ -348,9 +348,8 @@ class ObjectLayer:
         if prop.origin == Origin.STATE:
             return self._mcp.server.state[prop.name]
         value = getattr(obj, prop.name)
-        encode = getattr(type(obj), "_mcp_encode_field", None)
-        if prop.origin == Origin.FIELD and encode is not None:
-            value = encode(prop.name, value)  # as the model's client gets it
+        if prop.origin == Origin.FIELD:  # as the model's client gets it
+            value = type(obj)._mcp_encode_field(prop.name, value)
         return value
 
     def _written(self, cls, prop, value, path, resolve):
@@ -361,11 +360,10 @@ class ObjectLayer:
         value = from_json(
             value, prop.type_def, resolve if prop.reference else None, path
         )
-        decode = getattr(cls, "_mcp_decode_field", None)
-        if prop.origin != Origin.FIELD or decode is None:
+        if prop.origin != Origin.FIELD:
             return value
         try:
-            return decode(prop.name, value)
+            return cls._mcp_decode_field(prop.name, value)
         except Exception as e:
             msg = f"{path}: {error_text(e)}"
             raise ValidationError(msg) from None
@@ -466,7 +464,8 @@ class ObjectLayer:
 
     def _resolver(self, scope, read_only):
         """``resolve(value, cls, path)`` for object-typed parameters and
-        properties: an id or name of a reachable object of class ``cls``."""
+        properties: an id or name of a reachable object of class ``cls``, or of
+        one of the classes of a tuple (a union's)."""
         graph = None
 
         def resolve(value, cls, path):
@@ -478,7 +477,8 @@ class ObjectLayer:
                 named = graph.entries[value][0]
                 if named is not None:
                     found = graph.objects.get(named._id)
-            expected = type_name(cls)
+            classes = cls if isinstance(cls, tuple) else (cls,)
+            expected = " or ".join(type_name(c) for c in classes)
             if found is None or found[0] is self.state:
                 msg = (
                     f"{path}: {json.dumps(value)} is not the id or name of an object "
@@ -486,7 +486,7 @@ class ObjectLayer:
                 )
                 raise ValidationError(msg)
             obj, writable = found
-            if not isinstance(obj, cls):
+            if not isinstance(obj, classes):
                 msg = (
                     f"{path}: {json.dumps(value)} has type {self._type(obj)}, "
                     f"not {expected}"
@@ -713,8 +713,11 @@ class ObjectLayer:
             ]
             return [v for v in items if v is not _HIDDEN]
         if isinstance(value, (set, frozenset)):
-            items = [self._encode(v, graph, reads, read, f"{path}[]") for v in value]
-            return sorted((v for v in items if v is not _HIDDEN), key=str)
+            items = [
+                self._encode(v, graph, reads, read, f"{path}[]")
+                for v in _set_items(value)
+            ]
+            return [v for v in items if v is not _HIDDEN]
         if isinstance(value, dict):
             items = {
                 json_key(k, path): self._encode(v, graph, reads, read, f"{path}.{k}")
@@ -1043,21 +1046,17 @@ class ObjectLayer:
 
         state = self._mcp.server.state
         applied = []
+        # Fields and state keys first, then setters, each in the order given.
+        # A write that raises (a setter, or a model's synchronous watcher)
+        # stops the update
+        order = sorted(converted, key=lambda n: props[n].origin == Origin.PROPERTY)
         with state:
-            # Fields and state keys first, all at once: they cannot fail
-            for name, value in converted.items():
-                if props[name].origin == Origin.STATE:
-                    state[name] = value
-                    applied.append(name)
-                elif props[name].origin == Origin.FIELD:
-                    setattr(obj, name, value)
-                    applied.append(name)
-            # Then setters, in order: one that raises stops the update
-            for name, value in converted.items():
-                if props[name].origin != Origin.PROPERTY:
-                    continue
+            for name in order:
                 try:
-                    setattr(obj, name, value)
+                    if props[name].origin == Origin.STATE:
+                        state[name] = converted[name]
+                    else:
+                        setattr(obj, name, converted[name])
                 except Exception as e:
                     done = f"; applied: {', '.join(applied)}" if applied else ""
                     msg = f"Setting {label}.{name} failed: {error_text(e)}{done}"
@@ -1227,7 +1226,7 @@ class ObjectLayer:
 
 def _objects_within(value, is_obj, limit=None):
     """The objects in ``value``, at any depth of lists, tuples, sets and dict
-    values. ``limit`` keeps the first items of each list or tuple, as a
+    values. ``limit`` keeps the first items of each list, tuple or set, as a
     capped value shows them."""
     if is_obj(value):
         yield value
@@ -1235,11 +1234,24 @@ def _objects_within(value, is_obj, limit=None):
         for item in value[:limit]:
             yield from _objects_within(item, is_obj, limit)
     elif isinstance(value, (set, frozenset)):
-        for item in value:
+        for item in _set_items(value)[:limit]:
             yield from _objects_within(item, is_obj, limit)
     elif isinstance(value, dict):
         for item in value.values():
             yield from _objects_within(item, is_obj, limit)
+
+
+def _set_items(value):
+    """The items of a set in the order replies show them, which a capped set
+    keeps the first of: objects first, in the order of their ids, then the
+    others."""
+
+    def key(item):
+        if is_object(item):
+            return (0, len(item._id), item._id)
+        return (1, 0, str(item))
+
+    return sorted(value, key=key)
 
 
 def _holds_objects(value):

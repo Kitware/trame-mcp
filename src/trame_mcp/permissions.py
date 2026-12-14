@@ -3,8 +3,8 @@ allow or withhold (``mcp.permissions``, ``--mcp-permission-allow`` and
 ``--mcp-permission-deny``).
 
 The application declares each capability it controls, and names the
-permissions that a tool, a method, a property or a constructor needs with
-``requires=``:
+permissions that a tool, a resource, a prompt, a method, a property or a
+constructor needs with ``requires=``:
 
 .. code-block:: python
 
@@ -18,8 +18,9 @@ permissions that a tool, a method, a property or a constructor needs with
     def list_files(self, path: str) -> dict: ...
 
 While a permission is denied, what needs it is left out of what agents are
-offered (``tools/list``, ``object_types``), and calls to it are refused
-with :class:`PermissionDeniedError`. A client that listed the tools
+offered (``tools/list``, ``resources/list``, ``prompts/list``,
+``object_types``), and calls to it are refused with
+:class:`PermissionDeniedError`. A client that listed the tools
 earlier still has them, and nothing tells it the list changed.
 ``require()`` checks inside a call, for a need that depends on the
 arguments.
@@ -53,11 +54,15 @@ A switch that needs an edit that isn't allowed is ignored. ``locked`` tells a
 UI which switches to disable: a permission that can't change holds allowed
 the ones it requires, and holds denied those requiring it.
 
-A name the application does not declare is reported when the server starts.
-Denied, it refuses every agent call: the user meant to withhold something,
-and a typo must not leave it allowed. Allowed, it only leaves the agent with
-less than meant. Allowing a permission whose requirements stay denied keeps
-it denied, and is reported too.
+A name the launch flags give that the application does not declare is
+reported when the server starts. Denied, it refuses every agent call: the
+user meant to withhold something, and a typo must not leave it allowed.
+Allowed, it only leaves the agent with less than meant. Allowing a permission
+whose requirements stay denied keeps it denied, and is reported too. In the
+application's own code, an undeclared name raises ``KeyError``: an assignment
+does at once, and ``set_defaults()`` does when the server starts, which it
+then doesn't. A permission declared once the server runs takes its default
+from ``declare(..., allowed=...)``.
 """
 
 from __future__ import annotations
@@ -363,6 +368,20 @@ class Permissions(Mapping):
         report what the launch flags allow that stays denied, and the names they
         give that match no permission. From then on, the denied ones refuse every
         agent call."""
+        declared = ", ".join(self._declared) or "none"
+        for option, names, reserved in (
+            ("mcp_permission_deny", defaults.denied, ALL),
+            ("mcp_permission_allow", defaults.allowed, NONE),
+        ):
+            unknown = sorted(set(names) - self._declared.keys() - {reserved})
+            if unknown:
+                msg = (
+                    f"server.cli.set_defaults({option}=...) names "
+                    f"{', '.join(unknown)}, which this application does not declare "
+                    f"(it declares: {declared}). A permission declared once the "
+                    f"server runs takes its default from declare(..., allowed=...)"
+                )
+                raise KeyError(msg)
         self._default_allowed = frozenset(defaults.allowed)
         self._default_denied = frozenset(defaults.denied)
         self._allow_mutable = PERMISSION_ALLOW in mutable
@@ -372,7 +391,6 @@ class Permissions(Mapping):
         self._refresh()
         self._started = True
         self._report_unmet(self._declared)
-        declared = ", ".join(self._declared) or "none"
         unknown = self._unknown_at_launch()
         if unknown:
             logger.error(

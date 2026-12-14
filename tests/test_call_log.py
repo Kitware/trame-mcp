@@ -177,6 +177,21 @@ async def test_clients_without_a_session_are_named_by_themselves(
 
 
 @pytest.mark.asyncio
+async def test_clients_with_a_session_are_named_by_its_start(
+    tools,
+    lines,
+    logging_on,  # noqa: ARG001
+):
+    """Clients of earlier revisions: the start of the session id they send,
+    which comes from them too, so kept to safe characters."""
+    call = rpc("tools/call", {"name": "add", "arguments": {"a": 1}})
+    await tools.protocol.handle(call, session="Ab3-_9xyz")
+    await tools.protocol.handle(call, session="\x1b[2Jxyz")
+    callers = [line.split("]")[0] + "]" for line in lines]
+    assert callers == ["mcp[Ab3-_9]", "mcp[__2Jxy]"]
+
+
+@pytest.mark.asyncio
 async def test_failures_say_what_the_agent_saw(tools, lines, logging_on):  # noqa: ARG001
     await tools.protocol.handle(rpc("tools/call", {"name": "failing"}))
     await tools.protocol.handle(

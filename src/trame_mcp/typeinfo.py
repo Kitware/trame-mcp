@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 
 from trame_common.obj import mcp as declarations
-from trame_common.obj.mcp import METHOD_MARKER, PROPERTY_MARKER
+from trame_common.obj.mcp import METHOD_MARKER, PROPERTY_MARKER, permission_names
 
 from trame_mcp.protocol import READ_ONLY_HINT
 from trame_mcp.schema import (
@@ -314,7 +314,7 @@ def _build(cls):
             schema=schema,
             description=description,
             writable=not opts.get("read_only", False),
-            requires=opts.get("requires", ()),
+            requires=permission_names(opts.get("requires")),
             reference=f.holds_objects,
             type_def=f.type_def,
         )
@@ -341,8 +341,8 @@ def _build(cls):
             schema=schema,
             description=description or docstring(member.fget),
             writable=member.fset is not None and not opts.get("read_only"),
-            requires=opts.get("requires", ()),
-            set_requires=opts.get("set_requires", ()),
+            requires=permission_names(opts.get("requires")),
+            set_requires=permission_names(opts.get("set_requires")),
             reference=bool(object_classes(hint)),
             type_def=hint,
         )
@@ -404,7 +404,7 @@ def _methods(cls, options, base):
             read_only=bool(read_only),
             annotations=annotations or None,
             concurrent=bool(opts.get("concurrent", False)),
-            requires=tuple(opts.get("requires", ())),
+            requires=permission_names(opts.get("requires")),
         )
     return methods
 
@@ -421,7 +421,7 @@ def _constructor(cls):
         constructor = Constructor(
             attr=None,
             description=declared.description,
-            requires=tuple(declared.requires),
+            requires=permission_names(declared.requires),
         )
         return constructor, None
 
@@ -441,7 +441,7 @@ def _constructor(cls):
         Constructor(
             attr=attr,
             description=declared.description or docstring(member.__func__) or "",
-            requires=tuple(declared.requires),
+            requires=permission_names(declared.requires),
             server=parameters[0],
         ),
         None,

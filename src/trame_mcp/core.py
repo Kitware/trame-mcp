@@ -141,6 +141,7 @@ class ResourceEntry:
     description: str | None
     mime_type: str | None
     fn: object
+    requires: tuple = ()  # permission names (mcp.permissions)
 
 
 @dataclass
@@ -149,6 +150,7 @@ class PromptEntry:
     description: str | None
     arguments: list
     fn: object
+    requires: tuple = ()  # permission names (mcp.permissions)
 
 
 def _tool_annotations(read_only, annotations):
@@ -274,14 +276,22 @@ class MCP:
         self._shared.started = True
         self._permissions._start(defaults, self._shared.mutable)
         self._objects.start()
+        for what, entries in (
+            ("Tool", self._tools.values()),
+            ("Resource", self._resources.values()),
+            ("Prompt", self._prompts.values()),
+        ):
+            for entry in entries:
+                label = getattr(entry, "uri", entry.name)
+                unknown = [n for n in entry.requires if n not in self._permissions]
+                if unknown:
+                    logger.warning(
+                        "%s %s requires undeclared permissions %s; it is never offered",
+                        what,
+                        label,
+                        unknown,
+                    )
         for entry in self._tools.values():
-            unknown = [n for n in entry.requires if n not in self._permissions]
-            if unknown:
-                logger.warning(
-                    "Tool %s requires undeclared permissions %s; it is never offered",
-                    entry.name,
-                    unknown,
-                )
             self._check_length(entry.name, warn=True)
 
     def _may_serve_http(self):
@@ -576,7 +586,8 @@ class MCP:
     def permissions(self):
         """The permissions: capabilities that the people running the application can
         allow or withhold. ``declare()`` each one, then name the permissions that
-        a tool, method, property or constructor needs with ``requires=``.
+        a tool, resource, prompt, method, property or constructor needs with
+        ``requires=``.
         ``--mcp-permission-allow`` and ``--mcp-permission-deny`` win over the
         application's values. Once the server runs, the lists change only if
         :attr:`mutable` names them (``permissions.locked``)."""
@@ -702,25 +713,42 @@ class MCP:
             return decorate
         return decorate(fn)
 
-    def resource(self, uri, *, name=None, description=None, mime_type=None):
+    def resource(
+        self, uri, *, name=None, description=None, mime_type=None, requires=None
+    ):
         """Serve what a function returns as the resource ``uri``. This returns a
         decorator; for a method, call it as
-        ``server.mcp.resource(uri)(self.guide)``."""
+        ``server.mcp.resource(uri)(self.guide)``.
+
+        :param requires: the permission, or list of permissions, that reading it
+            needs (see :attr:`permissions`). While one is denied, agents are not
+            offered the resource, and reading it is refused.
+        """
 
         def decorate(f):
             self._add_resource(
-                f, uri=uri, name=name, description=description, mime_type=mime_type
+                f,
+                uri=uri,
+                name=name,
+                description=description,
+                mime_type=mime_type,
+                requires=requires,
             )
             return f
 
         return decorate
 
-    def prompt(self, fn=None, *, name=None, description=None):
+    def prompt(self, fn=None, *, name=None, description=None, requires=None):
         """Make a function, or a bound method, a prompt. Use it as a decorator or
-        call it."""
+        call it.
+
+        :param requires: the permission, or list of permissions, that getting it
+            needs (see :attr:`permissions`). While one is denied, agents are not
+            offered the prompt, and getting it is refused.
+        """
 
         def decorate(f):
-            self._add_prompt(f, name=name, description=description)
+            self._add_prompt(f, name=name, description=description, requires=requires)
             return f
 
         if fn is None:
@@ -803,7 +831,9 @@ class MCP:
             entry.cached_schema = (version, schema)
         return schema
 
-    def _add_resource(self, fn, uri, name=None, description=None, mime_type=None):
+    def _add_resource(
+        self, fn, uri, name=None, description=None, mime_type=None, requires=None
+    ):
         if uri in self._resources:
             msg = f"A resource with uri {uri!r} is already registered"
             raise ValueError(msg)
@@ -813,9 +843,10 @@ class MCP:
             description=description or docstring(fn),
             mime_type=mime_type,
             fn=fn,
+            requires=permission_names(requires),
         )
 
-    def _add_prompt(self, fn, name=None, description=None):
+    def _add_prompt(self, fn, name=None, description=None, requires=None):
         prompt_name = name or fn.__name__
         if prompt_name in self._prompts:
             msg = f"A prompt named {prompt_name!r} is already registered"
@@ -843,6 +874,7 @@ class MCP:
             description=description or docstring(fn),
             arguments=arguments,
             fn=fn,
+            requires=permission_names(requires),
         )
 
     def list_tools(self):
@@ -855,13 +887,22 @@ class MCP:
         return self._tools.get(name)
 
     def list_resources(self):
-        return list(self._resources.values())
+        """The resources offered to agents: those whose permissions are all
+        allowed. ``get_resource`` finds the others too, so that reading one is
+        refused with the reason."""
+        return [
+            r for r in self._resources.values() if self._permissions.allows(r.requires)
+        ]
 
     def get_resource(self, uri):
         return self._resources.get(uri)
 
     def list_prompts(self):
-        return list(self._prompts.values())
+        """The prompts offered to agents: those whose permissions are all
+        allowed, as for tools and resources."""
+        return [
+            p for p in self._prompts.values() if self._permissions.allows(p.requires)
+        ]
 
     def get_prompt(self, name):
         return self._prompts.get(name)

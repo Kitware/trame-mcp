@@ -54,7 +54,7 @@ the rest."""
 UPDATE_DESCRIPTION = """\
 Write properties of an object: `values` maps property names to values \
 (objects by id), as object_get reads them. Every value is checked before any \
-is applied."""
+is applied; if writing one then fails, the error names those already written."""
 
 CALL_DESCRIPTION = """\
 Call a method of an object. `args` maps parameter names to values (objects by \

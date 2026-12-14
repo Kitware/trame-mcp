@@ -186,14 +186,17 @@ def request_version(message):
 
 def _caller(message, session):
     """Who is asking, for the call log: the start of an HTTP session id,
-    else the name the client gives, kept to a few safe characters."""
+    else the name the client gives. Both come from the client, so they are
+    kept to a few safe characters."""
     if isinstance(session, str):
-        return session[:6]
-    info = _meta(message.get("params")).get(CLIENT_INFO_KEY)
-    name = info.get("name") if isinstance(info, dict) else None
-    if not isinstance(name, str):
-        return None
-    return re.sub(r"[^A-Za-z0-9_.-]", "_", name)[:24] or None
+        name, size = session, 6
+    else:
+        info = _meta(message.get("params")).get(CLIENT_INFO_KEY)
+        name = info.get("name") if isinstance(info, dict) else None
+        if not isinstance(name, str):
+            return None
+        size = 24
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", name)[:size] or None
 
 
 def _reporter(params, notify):
@@ -641,6 +644,9 @@ class MCPProtocol:
                 raise _InvalidParams(msg)
 
         with call_log.logged(call_log.RESOURCE, entry.uri):
+            self._mcp.permissions.require(
+                *entry.requires, what=f"The resource {entry.uri}"
+            )
             # As a tool call: one at a time, and what it changes is flushed
             async with self.locked():
                 value = await self._call_flushing(entry.fn, {})
@@ -677,6 +683,7 @@ class MCPProtocol:
 
         arguments = params.get("arguments") or {}
         with call_log.logged(call_log.PROMPT, name, arguments):
+            self._mcp.permissions.require(*entry.requires, what=f"The prompt {name}")
             try:
                 inspect.signature(entry.fn).bind(**arguments)
             except TypeError as e:

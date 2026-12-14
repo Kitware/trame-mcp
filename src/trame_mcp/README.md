@@ -60,10 +60,8 @@ Types of classes adapt it through its `_mcp_*` hooks: components ask to be held
 weakly (`_mcp_hold_weakly`), and trame-dataclass models give their fields, their
 constructor, and `_mcp_settle()`, which waits for the work a change starts.
 Models also convert a field's value as their client does (a `FieldEncoder`),
-with `_mcp_encode_field(name, value)` and `_mcp_decode_field(name, value)`.
-`MCPExposable` has no default for those two yet: the object layer calls them
-when a class has them, and leaves values as they are otherwise. They move to
-trame-common, as defaults that do that, when it next changes.
+with `_mcp_encode_field(name, value)` and `_mcp_decode_field(name, value)`,
+whose defaults in `MCPExposable` leave values as they are.
 
 ## Creation and life cycle
 

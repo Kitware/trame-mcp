@@ -339,6 +339,76 @@ async def test_fields_go_through_their_class_encoding(server):
     assert item.cutoff == Path("/scans")
 
 
+class Limits(MCPExposable, mcp={"description": "Fields whose writes may fail"}):
+    """As a model whose synchronous watcher raises: the field's value is stored,
+    then the watcher fails."""
+
+    def __init__(self):
+        self.low = 0
+        self._high = 0
+
+    @property
+    def high(self):
+        return self._high
+
+    @high.setter
+    def high(self, value):
+        self._high = value
+        if value < self.low:
+            msg = "high is below low"
+            raise ValueError(msg)
+
+    @classmethod
+    def _mcp_field_names(cls):
+        return ("low", "high")
+
+    @classmethod
+    def _mcp_fields(cls):
+        return {n: Field(n, int, {"read_only": False}) for n in ("low", "high")}
+
+
+@pytest.mark.asyncio
+async def test_a_field_write_that_raises_says_what_was_applied(server):
+    limits = Limits()
+    server.mcp.expose_object(limits, "limits")
+    message = await fails(
+        server, "object_update", target="limits", values={"low": 5, "high": 1}
+    )
+    assert message == (
+        f"Setting Limits {limits._id}.high failed: ValueError: high is below low; "
+        f"applied: low"
+    )
+    assert limits.low == 5
+
+
+class Vault(MCPExposable, mcp={"description": "Its own field hook"}):
+    """A class giving its fields' options itself, a permission as a string."""
+
+    def __init__(self):
+        self.key = "k"
+
+    @classmethod
+    def _mcp_field_names(cls):
+        return ("key",)
+
+    @classmethod
+    def _mcp_fields(cls):
+        return {"key": Field("key", str, {"read_only": False, "requires": "files"})}
+
+
+@pytest.mark.asyncio
+async def test_permissions_a_class_gives_itself_are_names(server):
+    server.mcp.permissions.declare("files", "Read files")
+    vault = Vault()
+    server.mcp.expose_object(vault, "vault")
+    steps = [{"update": "vault", "values": {"key": "k2"}}]
+    await ok(server, "object_batch", steps=steps)
+    assert vault.key == "k2"
+    server.mcp.permissions["files"] = False
+    assert "values" not in read(await ok(server, "object_get", target="vault"))
+    await fails(server, "object_batch", steps=steps)
+
+
 @pytest.mark.asyncio
 async def test_any_class_can_mix_in_exposable(server):
     server.mcp.expose_object(Lens(), "lens")
@@ -373,6 +443,38 @@ class Shelf(TrameComponent):
     def distinct(self) -> set[Viewport]:
         """The viewports, once each."""
         return set(self._rows["top"])
+
+
+class Rack(TrameComponent):
+    def __init__(self, server):
+        super().__init__(server)
+        self.views = [Viewport(server, "red"), Viewport(server, "blue")]
+
+    @mcp.method(read_only=True)
+    def listed(self) -> list[Viewport]:
+        return self.views
+
+
+@pytest.mark.asyncio
+async def test_references_follow_indexes_from_either_end(server):
+    rack = Rack(server)  # names hold components weakly
+    rack.mcp_expose("rack")
+
+    async def background(reference):
+        steps = [
+            {"call": "rack", "method": "listed", "as": "v"},
+            {"call": reference, "method": "describe_view"},
+        ]
+        value, error = await call(server, "object_batch", steps=steps)
+        return value if error else value["results"][1]["background"]
+
+    assert await background("@v.0") == "red"
+    assert await background("@v.1") == "blue"
+    assert await background("@v.-1") == "blue"
+    assert await background("@v.-2") == "red"
+    for index in ("2", "-3", "1_0", " 1", "+1", "\u0661", "x"):
+        message = await background(f"@v.{index}")
+        assert f"@v has 2 items, no index {index!r}" in message, message
 
 
 @pytest.mark.asyncio
@@ -904,6 +1006,44 @@ async def test_call_with_object_arguments(server):
         server, "object_call", target=desk._id, method="pick", args={"view": "999"}
     )
     assert "is not the id or name of an object agents can reach" in message
+
+
+@pytest.mark.asyncio
+async def test_object_parameters_in_unions(server):
+    desk, view = Desk(server), Viewport(server)
+    desk.mcp_expose("desk")
+    view.mcp_expose("view")
+
+    @server.mcp.tool
+    def kind(target: Viewport | Desk) -> str:
+        """The kind of an object."""
+        return type(target).__name__
+
+    @server.mcp.tool
+    def reset(target: Literal["all"] | Viewport) -> str:
+        """Reset one viewport, or all."""
+        return target if isinstance(target, str) else type(target).__name__
+
+    @server.mcp.tool
+    def label(target: str | Viewport) -> str:
+        """Label a viewport, or free text."""
+        return f"text {target}" if isinstance(target, str) else "viewport"
+
+    assert await ok(server, "kind", target="view") == "Viewport"
+    assert await ok(server, "kind", target=desk._id) == "Desk"
+    assert await ok(server, "reset", target="all") == "all"
+    assert await ok(server, "reset", target="view") == "Viewport"
+    message = await fails(server, "reset", target="desk")
+    assert message == 'arguments.target: "desk" has type Desk, not Viewport'
+    assert await ok(server, "label", target="view") == "viewport"
+    assert await ok(server, "label", target="desk") == "text desk"
+
+    plain = Plain(server)  # a component agents don't see
+    message = await fails(server, "kind", target=plain._id)
+    assert message == (
+        f'arguments.target: "{plain._id}" is not the id or name of an object agents '
+        f"can reach (an object of type Viewport or Desk is expected)"
+    )
 
 
 @pytest.mark.asyncio
@@ -1480,6 +1620,30 @@ async def test_replies_fit_the_budget(server):
         server.mcp.max_response_tokens = 10
 
 
+class Crowd(TrameComponent):
+    def __init__(self, server, kind):
+        super().__init__(server)
+        self.members = kind(Viewport(server) for _ in range(30))
+
+    @mcp.property
+    def members_held(self) -> list[Viewport] | set[Viewport]:
+        return self.members
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", [list, set])
+async def test_a_capped_value_reads_only_the_objects_it_shows(server, kind):
+    crowd = Crowd(server, kind)
+    crowd.mcp_expose("crowd")
+    value = await ok(server, "object_get", target="crowd", depth=2)
+    shown = [ref["id"] for ref in read(value)["values"]["members_held"]]
+    assert len(shown) == 20
+    assert value["more"][f"{crowd._id}.members_held"].startswith("20 of 30 items shown")
+    assert set(value["objects"]) == {crowd._id, *shown}
+    if kind is set:  # in the order of their ids
+        assert shown == sorted(shown, key=lambda i: (len(i), i))
+
+
 class Ledger(TrameComponent):
     @mcp.property
     def entries(self) -> list[str]:
@@ -1695,6 +1859,27 @@ class Studio(TrameComponent):
     def reset(self) -> str:
         """Back to defaults."""
         return "reset"
+
+
+class Archive(TrameComponent):
+    @mcp.resource("app://archive", requires="files")
+    def listing(self) -> str:
+        return "a, b"
+
+    @mcp.prompt(requires=["files"])
+    def tidy(self) -> str:
+        return "Tidy the archive"
+
+
+@pytest.mark.asyncio
+async def test_first_class_resources_and_prompts_take_permissions(server):
+    server.mcp.permissions.declare("files", "Read files")
+    Archive(server)
+    assert server.mcp.get_resource("app://archive").requires == ("files",)
+    assert server.mcp.get_prompt("tidy").requires == ("files",)
+    server.mcp.permissions["files"] = False
+    assert (await rpc(server, "resources/list"))["resources"] == []
+    assert (await rpc(server, "prompts/list"))["prompts"] == []
 
 
 async def rpc(server, method, **params):

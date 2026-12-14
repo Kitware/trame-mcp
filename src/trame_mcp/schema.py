@@ -129,8 +129,16 @@ def from_json(value, annotation, resolve=None, path="value"):
 
     With ``resolve``, an id or name given where the annotation names a class
     whose instances agents reach becomes the object: ``resolve(id, cls,
-    path)`` returns it or raises. Converting a value twice gives the same
-    value, so ids can be resolved after the shape is restored.
+    path)`` returns it or raises :class:`ValidationError` when no object of
+    class ``cls`` (a class, or a tuple of them) has that id or name.
+    Converting a value twice gives the same value, so ids can be resolved
+    after the shape is restored.
+
+    In a union, whatever the order of its members, a string is one of its
+    literal values, else the id or name of an object of one of its classes,
+    else the string itself when the union takes ``str``. An array or a dict
+    takes the first of the union's arrays or dicts it fits, those holding
+    objects first.
     """
     if value is None or annotation is None or annotation is inspect.Parameter.empty:
         return value
@@ -143,22 +151,10 @@ def from_json(value, annotation, resolve=None, path="value"):
     if origin is typing.Annotated:
         return from_json(value, args[0], resolve, path)
     if origin in (typing.Union, types.UnionType):
-        for arg in args:
-            base = (
-                typing.get_args(arg)[0]
-                if typing.get_origin(arg) is typing.Annotated
-                else arg
-            )
-            container = typing.get_origin(base) or base
-            if isinstance(value, str):
-                if resolve is not None and object_class(base) is not None:
-                    return resolve(value, base, path)
-            elif isinstance(value, dict):
-                if container is dict:
-                    return from_json(value, base, resolve, path)
-            elif isinstance(value, _ARRAYS) and container in _ARRAYS:
-                return from_json(value, base, resolve, path)
-        return value
+        members = [_unannotated(arg) for arg in args]
+        if isinstance(value, str):
+            return _string_in_union(value, members, resolve, path)
+        return _container_in_union(value, members, resolve, path)
     if isinstance(value, _ARRAYS):
         if annotation in (tuple, set, frozenset):
             return annotation(value)
@@ -181,6 +177,56 @@ def from_json(value, annotation, resolve=None, path="value"):
         return {
             k: from_json(v, args[1], resolve, f"{path}.{k}") for k, v in value.items()
         }
+    return value
+
+
+def _unannotated(annotation):
+    if typing.get_origin(annotation) is typing.Annotated:
+        return typing.get_args(annotation)[0]
+    return annotation
+
+
+def _string_in_union(value, members, resolve, path):
+    """A string given for the union of ``members``: one of their literal
+    values, else an object of one of their classes, else the string itself
+    when ``str`` is one of them."""
+    for member in members:
+        if typing.get_origin(member) is typing.Literal:
+            if value in typing.get_args(member):
+                return value
+    classes = tuple(c for c in map(object_class, members) if c is not None)
+    if resolve is None or not classes:
+        return value
+    try:
+        return resolve(value, classes, path)
+    except ValidationError:
+        if str in members:
+            return value
+        raise
+
+
+def _container_in_union(value, members, resolve, path):
+    """An array or a dict given for the union of ``members``: converted by the
+    first of the members of its kind it fits, those holding objects first.
+    Only an object of the wrong class fails to fit (``resolve`` raises): the
+    value was validated against the whole union already."""
+    kinds = (dict,) if isinstance(value, dict) else _ARRAYS
+    if not isinstance(value, kinds):
+        return value
+    candidates = [m for m in members if (typing.get_origin(m) or m) in kinds]
+    candidates.sort(key=lambda m: not object_classes(m))
+    errors = []
+    for member in candidates:
+        try:
+            return from_json(value, member, resolve, path)
+        except ValidationError as e:
+            errors.append(e)
+    if len(errors) == 1:
+        raise errors[0]
+    if errors:
+        reasons = "; ".join(str(e).removeprefix(f"{path}: ") for e in errors)
+        msg = f"{path}: does not match any allowed form ({reasons})"
+        raise ValidationError(msg)
     return value
 
 

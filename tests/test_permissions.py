@@ -164,6 +164,55 @@ async def test_a_denied_tool_is_not_offered_and_refused(mcp, permissions):
 
 
 @pytest.mark.asyncio
+async def test_denied_resources_and_prompts_are_not_offered_and_refused(
+    mcp, permissions
+):
+    @mcp.resource("app://notes", requires="files")
+    def notes() -> str:
+        return "secret notes"
+
+    @mcp.resource("app://about")
+    def about() -> str:
+        return "an app"
+
+    @mcp.prompt(requires=["files"])
+    def summarize() -> str:
+        return "Summarize the notes"
+
+    @mcp.prompt
+    def greet() -> str:
+        return "Hello"
+
+    async def listed(method, key, field):
+        reply = await mcp.protocol.handle(rpc(method))
+        return [item[field] for item in reply["result"][key]]
+
+    permissions["files"] = False
+    assert await listed("resources/list", "resources", "uri") == ["app://about"]
+    assert await listed("prompts/list", "prompts", "name") == ["greet"]
+
+    # A client that listed them earlier is refused, and nothing runs
+    reply = await mcp.protocol.handle(rpc("resources/read", {"uri": "app://notes"}))
+    assert reply["error"]["message"] == off(
+        "The resource app://notes", ("files", "Read files and folders")
+    )
+    reply = await mcp.protocol.handle(rpc("prompts/get", {"name": "summarize"}))
+    assert reply["error"]["message"] == off(
+        "The prompt summarize", ("files", "Read files and folders")
+    )
+
+    permissions["files"] = True
+    assert await listed("resources/list", "resources", "uri") == [
+        "app://notes",
+        "app://about",
+    ]
+    reply = await mcp.protocol.handle(rpc("resources/read", {"uri": "app://notes"}))
+    assert reply["result"]["contents"][0]["text"] == "secret notes"
+    reply = await mcp.protocol.handle(rpc("prompts/get", {"name": "summarize"}))
+    assert reply["result"]["messages"][0]["content"]["text"] == "Summarize the notes"
+
+
+@pytest.mark.asyncio
 async def test_a_tool_needing_several_permissions(mcp, permissions):
     permissions.declare("net", "Use the network")
 
@@ -226,13 +275,24 @@ async def test_a_tool_needing_an_undeclared_permission_is_never_offered(
     def fetch() -> str:
         return "fetched"
 
+    @mcp.resource("app://feed", requires="network")
+    def feed() -> str:
+        return "news"
+
+    @mcp.prompt(requires="network")
+    def browse() -> str:
+        return "Browse"
+
     assert mcp.list_tools() == []
+    assert mcp.list_resources() == []
+    assert mcp.list_prompts() == []
     with caplog.at_level(logging.WARNING, logger="trame_mcp"):
         await run_server(mcp.server)
-    assert (
-        "Tool fetch requires undeclared permissions ['network']; it is never offered"
-        in caplog.text
-    )
+    for what in ("Tool fetch", "Resource app://feed", "Prompt browse"):
+        assert (
+            f"{what} requires undeclared permissions ['network']; it is never offered"
+            in caplog.text
+        )
     reply = await mcp.protocol.handle(rpc("tools/call", {"name": "fetch"}))
     assert reply["result"]["isError"]
     assert reply["result"]["content"][0]["text"] == (
@@ -586,3 +646,22 @@ async def test_an_unknown_name_to_allow_is_only_reported(
         "declare (it declares: files, scripts)"
     ) in caplog.text
     assert (await mcp.client().call_tool("ping"))["content"][0]["text"] == "pong"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("option", ["mcp_permission_deny", "mcp_permission_allow"])
+async def test_an_unknown_name_in_the_application_defaults_stops_the_start(
+    monkeypatch, run_server, option
+):
+    """The application's own typo, as an assignment to an undeclared permission
+    is: the server doesn't start."""
+    mcp = _launched(monkeypatch, "")
+    mcp.server.cli.set_defaults(**{option: ["files", "script"]})
+    with pytest.raises(KeyError) as raised:
+        await run_server(mcp.server)
+    assert raised.value.args[0] == (
+        f"server.cli.set_defaults({option}=...) names script, which this "
+        f"application does not declare (it declares: files, scripts). A permission "
+        f"declared once the server runs takes its default from "
+        f"declare(..., allowed=...)"
+    )

@@ -493,6 +493,49 @@ def test_from_json_resolves_ids_where_objects_are_declared():
     assert from_json(shaped, set[Thing], resolve) == {"one"}
 
 
+class Gadget(MCPExposable):
+    pass
+
+
+def test_from_json_in_unions_whatever_the_order():
+    """A string is a literal value, else an object of one of the union's
+    classes, else plain text when the union takes str."""
+    objects = {"t": Thing(), "g": Gadget()}
+
+    def resolve(value, cls, path):
+        obj = objects.get(value)
+        if not isinstance(obj, cls):
+            msg = f"{path}: no {cls}"
+            raise ValidationError(msg)
+        return obj
+
+    for union in (Thing | Gadget, Gadget | Thing):
+        assert from_json("t", union, resolve) is objects["t"]
+        assert from_json("g", union, resolve) is objects["g"]
+        with pytest.raises(ValidationError):
+            from_json("other", union, resolve)
+    for union in (Literal["all"] | Thing, Thing | Literal["all"]):
+        assert from_json("all", union, resolve) == "all"
+        assert from_json("t", union, resolve) is objects["t"]
+        with pytest.raises(ValidationError):
+            from_json("g", union, resolve)
+    for union in (str | Thing, Thing | str, Annotated[str, "text"] | Thing):
+        assert from_json("t", union, resolve) is objects["t"]
+        assert from_json("hello", union, resolve) == "hello"
+        assert from_json("g", union, resolve) == "g"  # not a Thing: text
+    # Arrays take the member they fit, those holding objects first
+    for union in (list[Thing] | list[Gadget], list[Gadget] | list[Thing]):
+        assert from_json(["g", "g"], union, resolve) == [objects["g"]] * 2
+        with pytest.raises(ValidationError, match="does not match any allowed form"):
+            from_json(["t", "g"], union, resolve, "v")
+    for union in (list[str] | list[Thing], list[Thing] | list[str]):
+        assert from_json(["t"], union, resolve) == [objects["t"]]
+        assert from_json(["t", "x"], union, resolve) == ["t", "x"]
+    assert from_json({"a": "g"}, dict[str, Thing] | dict[str, Gadget], resolve) == {
+        "a": objects["g"]
+    }
+
+
 # -----------------------------------------------------------------------------
 # Docstrings
 # -----------------------------------------------------------------------------

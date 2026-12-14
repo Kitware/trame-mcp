@@ -43,7 +43,7 @@ BATCH_DESCRIPTION = """\
 Run steps in order, in one call: {"new": "<Type>", "args", "as"} builds an \
 object; {"call": target, "method", "args", "as"}; {"update": target, "values"}. \
 "@name" is the result of the step named so ("@name.prop.0" follows properties \
-and indexes, "@@" is a literal "@"). Steps are checked before any runs; the \
+and indexes, -1 being the last item; "@@" is a literal "@"). Steps are checked before any runs; the \
 first failure stops the batch and earlier steps stay applied. Later steps reach \
 the objects earlier steps built or returned; those no name reaches once it \
 ends are listed in "unattached", and their ids work in this reply only. Objects \
@@ -57,6 +57,8 @@ _STEP_KEYS = {
 }
 
 _STEP_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+# A list index in a reference: digits, negative from the end as in Python
+_INDEX = re.compile(r"-?[0-9]+")
 
 
 class BatchError(ToolError):
@@ -229,13 +231,13 @@ class ObjectBatch:
                     raise NotFoundError(msg)
                 value = value[segment]
             elif isinstance(value, (list, tuple)):
-                try:
-                    value = value[int(segment)]
-                except (ValueError, IndexError):
+                index = int(segment) if _INDEX.fullmatch(segment) else None
+                if index is None or not -len(value) <= index < len(value):
                     msg = (
                         f"{path}: {walked} has {len(value)} items, no index {segment!r}"
                     )
-                    raise NotFoundError(msg) from None
+                    raise NotFoundError(msg)
+                value = value[index]
             else:
                 type_name = "null" if value is None else type(value).__name__
                 msg = f"{path}: {walked} is {type_name}, which has no {segment!r}"
