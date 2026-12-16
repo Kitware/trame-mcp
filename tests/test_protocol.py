@@ -26,6 +26,9 @@ from trame_mcp.protocol import (
 
 LAUNCH_VARIABLES = ("TRAME_ARGS",)
 
+# The class of a Path here: PosixPath, or WindowsPath on Windows
+PATH = type(Path()).__name__
+
 _counter = itertools.count()
 
 
@@ -570,7 +573,7 @@ async def test_results_that_json_cannot_hold(mcp, caplog):
             response = await call_tool(mcp, "locate")
             assert response["result"]["isError"] is True
             assert text_of(response) == (
-                "locate ran, but its result cannot be sent as JSON: PosixPath at "
+                f"locate ran, but its result cannot be sent as JSON: {PATH} at "
                 "result.files[0]"
             )
         assert calls == [1, 1]
@@ -579,7 +582,7 @@ async def test_results_that_json_cannot_hold(mcp, caplog):
             "result.image (an Image is returned alone, or in Blocks)"
         )
         assert text_of(await call_tool(mcp, "framed")) == (
-            "framed ran, but its result cannot be sent as JSON: PosixPath at "
+            f"framed ran, but its result cannot be sent as JSON: {PATH} at "
             "result[1].path"
         )
         assert text_of(await call_tool(mcp, "by_pair")) == (
@@ -596,12 +599,12 @@ async def test_results_that_json_cannot_hold(mcp, caplog):
         assert response["error"] == {
             "code": INTERNAL_ERROR,
             "message": "The resource app://config ran, but its result cannot be "
-            "sent as JSON: PosixPath at result.root",
+            f"sent as JSON: {PATH} at result.root",
         }
         response = await mcp.protocol.handle(rpc("prompts/get", {"name": "review"}))
         assert response["error"]["message"] == (
             "The prompt review ran, but its result cannot be sent as JSON: "
-            "PosixPath at result[0].content.text"
+            f"{PATH} at result[0].content.text"
         )
     # Logged once each, as the application's bugs they are, with no traceback
     errors = [r for r in caplog.records if r.levelno >= logging.ERROR]

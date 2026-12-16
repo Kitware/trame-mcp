@@ -136,8 +136,8 @@ def is_loopback(host) -> bool:
 #: The shells the connection commands are written for: ``"posix"`` (bash,
 #: zsh), ``"cmd"`` and ``"powershell"`` (Windows PowerShell 5.1 and PowerShell 7)
 SHELLS = ("posix", "cmd", "powershell")
-# The characters every shell passes on as they are: inside double quotes, and
-# in cmd and after PowerShell's --% outside them
+# The characters every shell passes on as they are: inside double quotes, in
+# cmd outside them too, and inside PowerShell's single quotes
 _PLAIN = re.compile(r"[A-Za-z0-9 ._:/@\[\]+=,~-]*")
 
 
@@ -171,10 +171,12 @@ def claude_command(name, url, secret=None, shell="posix"):
 
     ``shell`` is where the command is run (:data:`SHELLS`). The JSON it holds
     needs quotes that each shell writes its own way: ``"posix"`` quotes it
-    with single quotes, and ``"cmd"`` and ``"powershell"`` with ``\\"``, after
-    PowerShell's ``--%``, which passes the rest of the line as it is. Those two
-    raise ``ValueError`` unless the name, URL and key are plain: letters,
-    digits, spaces and ``._:/@[]+=,~-``."""
+    with single quotes, and ``"cmd"`` with ``\\"``. ``"powershell"`` runs that
+    cmd command with ``cmd /c``: no quoting of PowerShell's own reaches the
+    program unchanged in both PowerShell 5.1 and 7, whatever runs Claude Code
+    (``claude.exe`` or ``claude.cmd``), but both pass a string to cmd as it is.
+    Those two raise ``ValueError`` unless the name, URL and key are plain:
+    letters, digits, spaces and ``._:/@[]+=,~-``."""
     _check_shell(shell)
     server = {"type": "http", "url": url}
     if secret:
@@ -183,9 +185,11 @@ def claude_command(name, url, secret=None, shell="posix"):
     if shell == "posix":
         return f"claude --mcp-config {shlex.quote(config)}"
     _check_plain(shell, name, url, secret)
-    quoted = '"' + config.replace('"', '\\"') + '"'
-    stop_parsing = "--% " if shell == "powershell" else ""
-    return f"claude {stop_parsing}--mcp-config {quoted}"
+    command = 'claude --mcp-config "' + config.replace('"', '\\"') + '"'
+    # Not PowerShell's --%: 7.3 and later pass what follows it to an .exe, as
+    # claude.exe is, split on spaces and quoted again. Only cmd and batch
+    # files get it as it is.
+    return f"cmd /c '{command}'" if shell == "powershell" else command
 
 
 def codex_command(name, url, secret=None, shell="posix"):

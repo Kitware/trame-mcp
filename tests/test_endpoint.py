@@ -6,6 +6,7 @@ import base64
 import itertools
 import json
 import logging
+import re
 import shlex
 import shutil
 import subprocess
@@ -624,9 +625,10 @@ def test_the_claude_command_for_windows_shells():
     assert claude_command("app", "http://h/mcp", "s3cret", "cmd") == (
         f"claude --mcp-config {quoted}"
     )
-    # --% passes the rest of the line as it is, in PowerShell 5.1 and 7
+    # PowerShell runs the cmd one: it passes a string to cmd as it is, in 5.1
+    # and 7, whatever program it is for
     assert claude_command("app", "http://h/mcp", "s3cret", "powershell") == (
-        f"claude --% --mcp-config {quoted}"
+        f"cmd /c 'claude --mcp-config {quoted}'"
     )
     # Characters these shells change are refused, not quoted wrong
     for key in ("a%b", 'a"b', "a&b", "a|b", "a^b", "a<b>", "a!b", "a\\b"):
@@ -642,32 +644,36 @@ PLAIN_URL = "http://[::1]:8080/mcp"
 PLAIN_KEY = "k3Y ._:/@[]+=,~-"
 
 
+POSIX_SHELLS = ("sh", "bash", "zsh")
+WINDOWS_SHELLS = ("cmd", "powershell", "pwsh")
+
+
 def _arguments_through(shell, command, tmp_path):
     """The arguments ``command`` gives its program, run in ``shell`` as a user
     would paste it: a stand-in program in place of claude or codex prints
     them."""
     script = tmp_path / "arguments.py"
     script.write_text("import json, sys\nprint(json.dumps(sys.argv[1:]))\n")
-    rest = command.split(" ", 1)[1]
-    if shell in ("cmd", "powershell", "pwsh"):
+    if shell in WINDOWS_SHELLS:
         stand_in = f'"{sys.executable}" "{script}"'
-        if shell == "cmd":
-            # /s: what follows /c is run as it is, its outer quotes removed
-            run = f'cmd /d /s /c "{stand_in} {rest}"'
-        else:
-            pasted = tmp_path / "pasted.ps1"
-            pasted.write_text(f"& {stand_in} {rest}\n")
-            run = [shell, "-NoProfile", "-NonInteractive"]
-            run += ["-ExecutionPolicy", "Bypass", "-File", str(pasted)]
     else:
         stand_in = f"{shlex.quote(sys.executable)} {shlex.quote(str(script))}"
-        run = [shell, "-c", f"{stand_in} {rest}"]
+    # The program, wherever the command runs it (PowerShell's through cmd)
+    pasted = re.sub(r"\b(claude|codex)\b", lambda _: stand_in, command, count=1)
+    if shell == "cmd":
+        # /s: what follows /c is run as it is, its outer quotes removed
+        run = f'cmd /d /s /c "{pasted}"'
+    elif shell in WINDOWS_SHELLS:
+        if pasted.startswith('"'):  # a quoted program is run with &
+            pasted = f"& {pasted}"
+        ps1 = tmp_path / "pasted.ps1"
+        ps1.write_text(f"{pasted}\n")
+        run = [shell, "-NoProfile", "-NonInteractive"]
+        run += ["-ExecutionPolicy", "Bypass", "-File", str(ps1)]
+    else:
+        run = [shell, "-c", pasted]
     done = subprocess.run(run, capture_output=True, text=True, check=True, timeout=60)
     return json.loads(done.stdout)
-
-
-POSIX_SHELLS = ("sh", "bash", "zsh")
-WINDOWS_SHELLS = ("cmd", "powershell", "pwsh")
 
 
 @pytest.mark.parametrize("shell", POSIX_SHELLS + WINDOWS_SHELLS)

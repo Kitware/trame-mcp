@@ -16,6 +16,9 @@ from trame_common.obj.mcp import Field, MCPExposable
 
 from trame_mcp.tools import OBJECT_TOOLS
 
+# The class of a Path here: PosixPath, or WindowsPath on Windows
+PATH = type(Path()).__name__
+
 _counter = itertools.count()
 
 
@@ -1795,7 +1798,7 @@ async def test_values_json_cannot_hold(server, caplog):
     value = read(await ok(server, "object_get", target="scan"))
     assert value["values"] == {"name": "scan", "tags": ["a", "b"]}
     assert value["errors"] == {
-        "folder": "cannot be sent as JSON: PosixPath at folder",
+        "folder": f"cannot be sent as JSON: {PATH} at folder",
         "samples": "cannot be sent as JSON: Samples at samples",
         "mean": "cannot be sent as JSON: nan at mean (JSON has no NaN or infinity)",
     }
@@ -1804,7 +1807,7 @@ async def test_values_json_cannot_hold(server, caplog):
     with caplog.at_level(logging.ERROR, logger="trame_mcp.objects"):
         message = await fails(server, "object_call", target="scan", method="files")
         assert message == (
-            "Scan.files ran, but its result cannot be sent as JSON: PosixPath at "
+            f"Scan.files ran, but its result cannot be sent as JSON: {PATH} at "
             "result.files[0]"
         )
         message = await fails(server, "object_call", target="scan", method="histogram")
