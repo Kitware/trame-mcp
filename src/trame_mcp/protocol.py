@@ -15,6 +15,7 @@ import contextlib
 import inspect
 import logging
 import re
+import weakref
 
 from trame_mcp import call_log, progress
 from trame_mcp.content import (
@@ -286,7 +287,9 @@ class MCPProtocol:
 
     def __init__(self, mcp):
         self._mcp = mcp
-        self._call_lock = asyncio.Lock()
+        # An asyncio.Lock belongs to the first loop that waits on it, and a
+        # server can run on another loop after a restart: one lock per loop
+        self._call_locks = weakref.WeakKeyDictionary()
         # (session, request id) -> task of a request still running, and the
         # tasks cancelled by the client -> its reason
         self._in_flight = {}
@@ -333,8 +336,16 @@ class MCPProtocol:
         rpc_id = message.get("id")
 
         if method is None:
-            # A response from the client to a server request needs nothing more.
-            return None
+            if "result" in message or "error" in message:
+                # A response from the client to a server request needs nothing more.
+                return None
+            valid_id = isinstance(rpc_id, (str, int)) and not isinstance(rpc_id, bool)
+            return _error(
+                rpc_id if valid_id else None,
+                INVALID_REQUEST,
+                "Invalid request: a request needs a method, and a response a "
+                "result or an error",
+            )
         if not isinstance(method, str):
             return _error(rpc_id, INVALID_REQUEST, "Invalid method")
         if is_request(message) and (error := check_id(message)) is not None:
@@ -602,7 +613,10 @@ class MCPProtocol:
         called method's own ``concurrent`` option decides.
         """
         if not (concurrent or self._mcp.concurrent_calls):
-            async with self._call_lock:
+            lock = self._call_locks.setdefault(
+                asyncio.get_running_loop(), asyncio.Lock()
+            )
+            async with lock:
                 yield
         else:
             yield

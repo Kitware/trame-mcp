@@ -14,7 +14,7 @@ stays off until the application or the ``--mcp`` launch flag turns it on.
 from trame_common.obj.mcp import Progress
 
 from trame_mcp.client import MCPClient, MCPError
-from trame_mcp.content import Image
+from trame_mcp.content import Blocks, Image
 from trame_mcp.core import MCP, MCPDisabledError
 from trame_mcp.endpoint import HTTPTransport, claude_command, codex_command
 from trame_mcp.permissions import PermissionDeniedError
@@ -24,6 +24,7 @@ __version__ = "1.0.0"
 
 __all__ = [
     "MCP",
+    "Blocks",
     "HTTPTransport",
     "Image",
     "MCPClient",

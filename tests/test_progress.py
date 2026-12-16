@@ -55,6 +55,21 @@ class Loader(TrameComponent):
         return "Scanned"
 
 
+class Dataset(TrameComponent):
+    """A dataset, opened by agents. No object holds one: a class marked for
+    agents can be built whether or not they reach an object of it."""
+
+    @mcp_decorators.constructor
+    @classmethod
+    async def open(cls, server, path: str, progress: Progress | None = None):
+        """Open a dataset."""
+        if progress:
+            await progress(1, total=2, message="Opening")
+        dataset = cls(server)
+        dataset.path = path
+        return dataset
+
+
 @pytest.fixture
 def mcp():
     server = new_server()
@@ -99,6 +114,9 @@ async def test_agents_dont_see_the_parameter(mcp):
     parameters = mcp.describe(Loader)["methods"]["load"]["parameters"]
     assert list(parameters["properties"]) == ["path"]
 
+    parameters = mcp.describe(Dataset)["constructor"]["parameters"]
+    assert list(parameters["properties"]) == ["path"]
+
 
 def test_reports_are_awaited_so_it_takes_async(mcp):
     def sync_crunch(progress: Progress | None = None) -> str:  # noqa: ARG001
@@ -114,6 +132,15 @@ def test_reports_are_awaited_so_it_takes_async(mcp):
 
     with pytest.raises(TypeError, match=r"SyncLoader\.load: a Progress parameter"):
         mcp.describe(SyncLoader)
+
+    class SyncDataset(TrameComponent):
+        @mcp_decorators.constructor
+        @classmethod
+        def open(cls, server, progress: Progress | None = None):  # noqa: ARG003
+            return cls(server)
+
+    with pytest.raises(TypeError, match=r"SyncDataset\.open: a Progress parameter"):
+        mcp.describe(SyncDataset)
 
 
 @pytest.mark.asyncio
@@ -178,6 +205,17 @@ async def test_a_batch_reports_its_steps(mcp):
     assert all(total == 2 for _, total, _ in reports)
     assert values[-1] == 2
     assert (0.5, 2, "Reading") in reports  # the first load, half way
+
+
+@pytest.mark.asyncio
+async def test_a_constructor_reports_within_its_step(mcp):
+    reports, on_progress = collector()
+    steps = [{"new": "Dataset", "args": {"path": "a"}, "as": "d"}]
+    result = await mcp.client().call_tool(
+        "object_batch", {"steps": steps}, on_progress=on_progress
+    )
+    assert "isError" not in result, result
+    assert reports == [(0.5, 1, "Opening"), (1, 1, None)]
 
 
 @pytest.mark.asyncio

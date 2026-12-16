@@ -28,7 +28,7 @@ from trame_mcp.schema import (
     is_object,
     validate,
 )
-from trame_mcp.typeinfo import type_name
+from trame_mcp.typeinfo import type_info, type_name, type_names
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +56,7 @@ _STEP_KEYS = {
     "update": ("update", "values"),
 }
 
-_STEP_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_STEP_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # A list index in a reference: digits, negative from the end as in Python
 _INDEX = re.compile(r"-?[0-9]+")
 
@@ -77,13 +77,27 @@ class ObjectBatch:
     def __init__(self, layer):
         self._layer = layer
 
-    def _constructible(self, graph):
-        """Types with a constructor, by name."""
-        return {
-            name: info
-            for name, info in self._layer._catalog(graph).items()
-            if info.constructor is not None
-        }
+    @staticmethod
+    def _buildable(name):
+        """The :class:`TypeInfo` of type ``name`` when agents can build it, else
+        None: any visible class with a constructor, whether or not agents reach
+        an object of it. Marking a class for agents allows it; ``mcp=False`` or
+        ``Cls.mcp_describe(False)`` withdraws it. Only the class named is
+        described, so a class elsewhere in the process stays out of it."""
+        cls = type_names()[1].get(name)
+        if cls is None:
+            return None
+        info = type_info(cls)
+        return info if info.constructor is not None else None
+
+    @staticmethod
+    def _buildable_names():
+        """The names of the types agents can build, for messages."""
+        return sorted(
+            name
+            for name, cls in list(type_names()[1].items())
+            if (declared := cls._mcp_constructor()) is not None and not declared.problem
+        )
 
     @staticmethod
     def _references(value):
@@ -99,15 +113,15 @@ class ObjectBatch:
                 yield from ObjectBatch._references(item)
 
     def _check_steps(self, steps):
-        """Validate every step before any runs, and return the types that can
-        be built."""
+        """Validate every step before any runs, and return the types its new
+        steps build, by name."""
 
         def fail(message):
             msg = f"Nothing was applied: {message}"
             raise ValidationError(msg)
 
         graph = self._layer._graph()
-        constructible = None
+        constructible = {}
         defined = set()
         built = {}  # "as" name of a new step -> its TypeInfo
         for index, step in enumerate(steps):
@@ -136,22 +150,21 @@ class ObjectBatch:
                 fail(f"{path}.args: expected an object")
             if "as" in step:
                 name = step["as"]
-                if not isinstance(name, str) or not _STEP_NAME.match(name):
+                if not isinstance(name, str) or not _STEP_NAME.fullmatch(name):
                     fail(
                         f"{path}.as: expected a name of letters, digits and underscores"
                     )
                 if name in defined:
                     fail(f"{path}.as: {name!r} already names an earlier step")
             if step_type == "new":
-                if constructible is None:
-                    constructible = self._constructible(graph)
                 name = step["new"]
-                if name not in constructible:
+                info = constructible.get(name) or self._buildable(name)
+                if info is None:
                     fail(
                         f"{path}: no type {json.dumps(name)} can be built; types with a "
-                        f"constructor: {', '.join(constructible) or 'none'}"
+                        f"constructor: {', '.join(self._buildable_names()) or 'none'}"
                     )
-                info = constructible[name]
+                constructible[name] = info
                 self._check_permissions(
                     info.constructor.requires, f"{path} (new {name})"
                 )
@@ -181,7 +194,7 @@ class ObjectBatch:
                     )
             if "as" in step:
                 defined.add(step["as"])
-        return constructible or {}
+        return constructible
 
     def _check_permissions(self, requires, what):
         try:
@@ -310,7 +323,7 @@ class ObjectBatch:
             fn = getattr(cls, constructor.attr)
             args = bind_arguments(fn, args, schema, label=label, positional=(None,))
             args = self._layer.resolve_arguments(fn, args, scope=scope, label=label)
-            instance = fn(self._layer._mcp.server, **args)
+            instance = fn(self._layer._mcp.server, **progress.inject(fn, args))
             if inspect.isawaitable(instance):
                 instance = await instance
         if not isinstance(instance, cls):

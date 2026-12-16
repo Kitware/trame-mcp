@@ -11,7 +11,7 @@ from typing import Annotated, Literal
 import pytest
 from trame.app import get_server
 
-from trame_mcp import Image, MCPDisabledError, MCPError, ToolError, __version__
+from trame_mcp import Blocks, Image, MCPDisabledError, MCPError, ToolError, __version__
 from trame_mcp.content import NotJSONError, to_json
 from trame_mcp.protocol import (
     INTERNAL_ERROR,
@@ -545,6 +545,10 @@ async def test_results_that_json_cannot_hold(mcp, caplog):
         return {"image": Image(b"png")}
 
     @mcp.tool
+    def framed() -> Blocks:
+        return Blocks("A frame", {"path": Path("/data/a.png")})
+
+    @mcp.tool
     def by_pair() -> dict:
         return {(1, 2): "pair"}
 
@@ -572,7 +576,11 @@ async def test_results_that_json_cannot_hold(mcp, caplog):
         assert calls == [1, 1]
         assert text_of(await call_tool(mcp, "preview")) == (
             "preview ran, but its result cannot be sent as JSON: Image at "
-            "result.image (an Image is returned alone, or in a list with text)"
+            "result.image (an Image is returned alone, or in Blocks)"
+        )
+        assert text_of(await call_tool(mcp, "framed")) == (
+            "framed ran, but its result cannot be sent as JSON: PosixPath at "
+            "result[1].path"
         )
         assert text_of(await call_tool(mcp, "by_pair")) == (
             "by_pair ran, but its result cannot be sent as JSON: tuple at result "
@@ -597,7 +605,7 @@ async def test_results_that_json_cannot_hold(mcp, caplog):
         )
     # Logged once each, as the application's bugs they are, with no traceback
     errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
-    assert len(errors) == 7
+    assert len(errors) == 8
     assert all(r.exc_info is None for r in errors)
 
 
@@ -627,12 +635,16 @@ async def test_results_become_content(mcp):
         return Image(png)
 
     @mcp.tool
-    def views() -> list:
-        return [Image(png, mime_type="image/jpeg"), "front"]
+    def views() -> Blocks:
+        return Blocks(Image(png, mime_type="image/jpeg"), "front", {"zoom": 2})
 
     @mcp.tool
     def numbers() -> list:
         return [1, 2.5, None]
+
+    @mcp.tool
+    def names() -> list[str]:
+        return ["front"]
 
     @mcp.tool
     def tagged() -> dict:
@@ -649,11 +661,14 @@ async def test_results_become_content(mcp):
         "content": [
             {"type": "image", "data": encoded, "mimeType": "image/jpeg"},
             {"type": "text", "text": "front"},
+            {"type": "text", "text": '{"zoom":2}'},
         ]
     }
     assert await result("numbers") == {
         "content": [{"type": "text", "text": "[1,2.5,null]"}]
     }
+    # A list is JSON, whatever it holds: only Blocks are several blocks
+    assert await result("names") == {"content": [{"type": "text", "text": '["front"]'}]}
     # Tuples and sets are arrays, as their schemas say
     assert (await result("tagged"))["content"][0]["text"] == (
         '{"tags":[1,2],"size":[3,4],"5":null}'
@@ -789,7 +804,12 @@ async def test_resources(protocol, mcp):
         "mimeType": "text/plain",
         "text": "# Readme",
     }
-    assert (await read("trame://sizes"))["text"] == "[1,2]"
+    # Sent as JSON, so labeled as JSON unless the app says otherwise
+    assert await read("trame://sizes") == {
+        "uri": "trame://sizes",
+        "mimeType": "application/json",
+        "text": "[1,2]",
+    }
 
     response = await protocol.handle(rpc("resources/read", {"uri": "trame://nope"}))
     assert response["error"]["code"] == INVALID_PARAMS
@@ -943,6 +963,29 @@ async def test_parallel_async_tool_calls_run_one_at_a_time(mcp):
         tag = log[i].split(":")[1]
         assert log[i] == f"start:{tag}"
         assert log[i + 1] == f"end:{tag}"
+
+
+def test_calls_run_one_at_a_time_on_each_loop(mcp):
+    """An asyncio.Lock belongs to the first loop that waits on it: a server
+    restarted on another loop still serializes its calls."""
+    log = []
+
+    @mcp.tool
+    async def slow(tag: str) -> str:
+        log.append(f"start:{tag}")
+        await asyncio.sleep(0.01)
+        log.append(f"end:{tag}")
+        return tag
+
+    async def overlapping():
+        return await asyncio.gather(
+            call_tool(mcp, "slow", tag="a"), call_tool(mcp, "slow", tag="b")
+        )
+
+    for _ in range(2):  # a new loop each time
+        responses = asyncio.run(overlapping())
+        assert [text_of(r) for r in responses] == ["a", "b"]
+    assert log == ["start:a", "end:a", "start:b", "end:b"] * 2
 
 
 @pytest.mark.asyncio

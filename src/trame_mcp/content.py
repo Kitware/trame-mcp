@@ -10,6 +10,7 @@ import mimetypes
 from pathlib import Path
 
 __all__ = [
+    "Blocks",
     "Image",
     "NotJSONError",
     "is_json_scalar",
@@ -53,6 +54,23 @@ class Image:
         }
 
 
+class Blocks:
+    """Several content blocks that a tool returns, in order: a string is a text
+    block, an :class:`Image` an image block, and anything else a text block
+    holding its JSON. A list is always sent as JSON, so this is how a tool
+    returns several blocks.
+
+    .. code-block:: python
+
+        @server.mcp.tool
+        def screenshot() -> Blocks:
+            return Blocks(Image(png_bytes), "The front view")
+    """
+
+    def __init__(self, *items):
+        self.items = items
+
+
 # The image types models accept, known whatever the platform's mimetypes table
 # holds (Python before 3.13 has no .webp)
 _IMAGE_TYPES = {
@@ -89,7 +107,9 @@ class NotJSONError(TypeError):
         else:
             message = f"{type(value).__name__} at {path}"
         if isinstance(value, Image):
-            message += " (an Image is returned alone, or in a list with text)"
+            message += " (an Image is returned alone, or in Blocks)"
+        elif isinstance(value, Blocks):
+            message += " (Blocks are returned alone)"
         super().__init__(message)
 
 
@@ -132,32 +152,36 @@ def _json_text(value):
     return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
 
 
+def _block(value, path):
+    """``value`` as one content block: a string as text, an image as an image,
+    anything else as its JSON text."""
+    if isinstance(value, Image):
+        return value.to_content()
+    if isinstance(value, str):
+        return {"type": "text", "text": value}
+    return {"type": "text", "text": _json_text(to_json(value, path))}
+
+
 def to_tool_result(value, structured=False) -> dict:
     """Convert a tool's return value into an MCP ``tools/call`` result.
 
-    Anything but text and images becomes compact JSON text. That includes None,
-    which becomes ``null`` rather than an empty reply that would leave the agent
-    guessing. With ``structured``, a dict is also sent as ``structuredContent``.
-    Clients that show both then put the same value in the agent's context twice
-    (see ``MCP.structured_content``). A value JSON cannot hold raises
+    A string is one text block, an :class:`Image` one image block, and
+    :class:`Blocks` one block per item. Anything else, lists included, becomes
+    compact JSON text. That includes None, which becomes ``null`` rather than
+    an empty reply that would leave the agent guessing. With ``structured``, a
+    dict is also sent as ``structuredContent``. Clients that show both then put
+    the same value in the agent's context twice (see
+    ``MCP.structured_content``). A value JSON cannot hold raises
     :class:`NotJSONError`."""
-    if isinstance(value, Image):
-        return {"content": [value.to_content()]}
-
-    if isinstance(value, str):
-        return {"content": [{"type": "text", "text": value}]}
-
-    if (
-        isinstance(value, (list, tuple))
-        and value
-        and all(isinstance(v, (Image, str)) for v in value)
-    ):
+    if isinstance(value, Blocks):
         return {
             "content": [
-                v.to_content() if isinstance(v, Image) else {"type": "text", "text": v}
-                for v in value
+                _block(item, f"result[{index}]")
+                for index, item in enumerate(value.items)
             ]
         }
+    if isinstance(value, (Image, str)):
+        return {"content": [_block(value, "result")]}
 
     value = to_json(value)
     result = {"content": [{"type": "text", "text": _json_text(value)}]}
@@ -175,18 +199,23 @@ def to_error_result(message: str) -> dict:
 
 def to_resource_contents(uri, value, mime_type=None) -> dict:
     """Convert a resource's return value into an MCP ``resources/read`` result:
-    bytes as a base64 blob, a string as text, anything else as JSON text. A
-    value JSON cannot hold raises :class:`NotJSONError`."""
+    bytes as a base64 blob, a string as text, anything else as JSON text. Its
+    MIME type is ``mime_type``, or else what it was sent as (bytes, text or
+    JSON). A value JSON cannot hold raises :class:`NotJSONError`."""
     if isinstance(value, bytes):
         content = {
             "uri": uri,
             "mimeType": mime_type or "application/octet-stream",
             "blob": base64.b64encode(value).decode("ascii"),
         }
-    else:
-        if not isinstance(value, str):
-            value = _json_text(to_json(value))
+    elif isinstance(value, str):
         content = {"uri": uri, "mimeType": mime_type or "text/plain", "text": value}
+    else:
+        content = {
+            "uri": uri,
+            "mimeType": mime_type or "application/json",
+            "text": _json_text(to_json(value)),
+        }
     return {"contents": [content]}
 
 

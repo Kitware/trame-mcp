@@ -14,6 +14,7 @@ requests to ``MCPEndpoint(server)`` itself.
 
 from trame_mcp.endpoint.core import (
     HTTP,
+    SHELLS,
     HTTPRequest,
     HTTPResponse,
     HTTPTransport,
@@ -25,6 +26,7 @@ from trame_mcp.endpoint.core import (
 
 __all__ = [
     "HTTP",
+    "SHELLS",
     "HTTPRequest",
     "HTTPResponse",
     "HTTPTransport",

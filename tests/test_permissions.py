@@ -160,7 +160,7 @@ async def test_a_denied_tool_is_not_offered_and_refused(mcp, permissions):
 
     permissions["files"] = True
     called = await mcp.client().call_tool("list_files", {"path": "/"})
-    assert [item["text"] for item in called["content"]] == ["/"]
+    assert [item["text"] for item in called["content"]] == ['["/"]']
 
 
 @pytest.mark.asyncio

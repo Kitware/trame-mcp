@@ -430,7 +430,9 @@ def _constructor(cls):
     if not isinstance(member, classmethod):
         msg = f"{cls.__name__}.{attr} is the constructor but is not a classmethod"
         raise ValueError(msg)
-    parameters = list(inspect.signature(getattr(cls, attr)).parameters)
+    fn = getattr(cls, attr)
+    check_progress(fn, f"{cls.__name__}.{attr}")
+    parameters = list(inspect.signature(fn).parameters)
     if not parameters:
         msg = (
             f"{cls.__name__}.{attr}: a constructor takes the trame server as its "

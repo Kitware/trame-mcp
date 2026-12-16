@@ -1402,7 +1402,7 @@ class Wall(TrameComponent):
         self._tiles = []
         self._posters = []
 
-    # Agents create the types they can reach, here through these properties
+    # What agents build is reached through these properties
     @mcp.property
     def tiles(self) -> list[Tile]:
         return list(self._tiles)
@@ -1449,7 +1449,7 @@ async def test_agents_create_components(server):
     assert results[0] == {"id": tile._id}
 
     # A step's name is checked before it is used, whatever its type
-    for name in (["t"], {"t": 1}, "1t"):
+    for name in (["t"], {"t": 1}, "1t", "t\n"):
         message = await fails(
             server, "object_batch", steps=[{"new": "Tile", "as": name}]
         )
@@ -1463,6 +1463,50 @@ async def test_agents_create_components(server):
         steps=[{"new": "Tile", "as": "t"}, {"new": "Tile", "as": "t"}],
     )
     assert message.endswith("steps[1].as: 't' already names an earlier step")
+
+
+class Memo(TrameComponent, mcp={"constructor": "default"}):
+    """A memo, which no object holds."""
+
+    @mcp.property
+    def text(self) -> str:
+        return getattr(self, "_text", "")
+
+    @text.setter
+    def text(self, value: str):
+        self._text = value
+
+
+class SealedMemo(Memo, mcp=False):
+    pass
+
+
+@pytest.mark.asyncio
+async def test_agents_use_any_class_marked_for_them(server):
+    """Marking a class lets agents describe and build it, whether or not they
+    reach an object of it; mcp=False withdraws it."""
+    wall = Wall(server)
+    wall.mcp_expose("wall")
+    assert "Memo" not in (await ok(server, "object_types"))["types"]
+
+    described = (await ok(server, "object_types", type_names=["Memo"]))["types"]
+    assert "constructor" in described["Memo"]
+    value = await ok(
+        server,
+        "object_batch",
+        steps=[
+            {"new": "Memo", "as": "m"},
+            {"update": "@m", "values": {"text": "hi"}},
+        ],
+    )
+    memo_id = value["results"][0]["id"]
+    assert value["unattached"] == [{"id": memo_id}]
+
+    message = await fails(server, "object_types", type_names=["SealedMemo"])
+    assert message.startswith("Unknown types or members: SealedMemo.")
+    message = await fails(server, "object_batch", steps=[{"new": "SealedMemo"}])
+    assert 'no type "SealedMemo" can be built; types with a constructor: ' in message
+    assert {"Memo", "Poster", "Tile"} <= set(message.split(": ")[-1].split(", "))
 
 
 class Stats(TrameComponent):

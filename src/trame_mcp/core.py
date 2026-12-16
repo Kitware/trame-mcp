@@ -41,10 +41,10 @@ DEFAULT_TRANSPORTS = (HTTP,)
 # Claude Code rejects a tool whose full name mcp__<server>__<tool> is longer
 MAX_FULL_TOOL_NAME = 64
 # What the MCP spec allows in a tool name
-TOOL_NAME = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+TOOL_NAME = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 # What a server name may hold: what agents allow in the tool names they build
 # from it (mcp__<server>__<tool>), and a bare key in TOML (Codex's config)
-SERVER_NAME = re.compile(r"^[A-Za-z0-9_-]+$")
+SERVER_NAME = re.compile(r"[A-Za-z0-9_-]+")
 _NOT_IN_SERVER_NAME = re.compile(r"[^A-Za-z0-9_-]")
 DEFAULT_NAME = "trame"
 
@@ -470,7 +470,7 @@ class MCP:
 
     @name.setter
     def name(self, value):
-        if value and not SERVER_NAME.match(str(value)):
+        if value and not SERVER_NAME.fullmatch(str(value)):
             msg = (
                 f"MCP name {value!r} may only hold letters, digits, '_' and '-': "
                 "agents build tool names from it"
@@ -684,9 +684,9 @@ class MCP:
         The type hints give the input schema. ``Annotated[T, "description",
         {json-schema}]`` adds a description and constraints, and a parameter
         typed with a component or model class takes that object's id or name.
-        Results: a ``str`` is sent as text, an ``Image`` as an image (a list of
-        them as several), and anything else as compact JSON text (``null`` for
-        None).
+        Results: a ``str`` is sent as text, an ``Image`` as an image, ``Blocks``
+        as several blocks, and anything else, lists included, as compact JSON
+        text (``null`` for None).
 
         :param name: the tool name (default: the function's).
         :param description: the text agents read (default: the docstring).
@@ -779,14 +779,14 @@ class MCP:
         requires=None,
     ):
         tool_name = name or fn.__name__
+        if not isinstance(tool_name, str) or not TOOL_NAME.fullmatch(tool_name):
+            msg = f"A tool name is 1-128 of A-Z a-z 0-9 _ - (and .), got {tool_name!r}"
+            raise ValueError(msg)
         if tool_name in OBJECT_TOOLS:
             msg = f"{tool_name!r} is the name of a built-in object tool; choose another"
             raise ValueError(msg)
         if tool_name in self._tools:
             msg = f"A tool named {tool_name!r} is already registered"
-            raise ValueError(msg)
-        if not isinstance(tool_name, str) or not TOOL_NAME.match(tool_name):
-            msg = f"A tool name is 1-128 of A-Z a-z 0-9 _ - (and .), got {tool_name!r}"
             raise ValueError(msg)
         if "." in tool_name:
             logger.warning(

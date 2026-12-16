@@ -7,6 +7,9 @@ import itertools
 import json
 import logging
 import shlex
+import shutil
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import aiohttp
@@ -21,6 +24,7 @@ from trame_server.protocol import CoreServer
 from trame_mcp import Progress
 from trame_mcp.core import endpoint_mounted
 from trame_mcp.endpoint import (
+    SHELLS,
     HTTPRequest,
     MCPEndpoint,
     claude_command,
@@ -200,9 +204,9 @@ async def test_a_request_reaches_the_protocol(handler):
     assert response.body == {"jsonrpc": "2.0", "id": 4, "result": {}}
     assert response.headers == {}
 
-    # an invalid JSON-RPC message is answered in the body
+    # an invalid JSON-RPC message is refused, and why is in the body
     response = await handler.post(request({"jsonrpc": "1.0", "id": 1}))
-    assert response.status == 200
+    assert response.status == 400
     assert response.body["error"]["code"] == INVALID_REQUEST
 
 
@@ -223,6 +227,26 @@ async def test_notifications_are_acknowledged_without_a_body(handler):
     assert (response.status, response.body) == (202, None)
     response = await handler.post(request({"jsonrpc": "2.0", "id": 9, "result": {}}))
     assert response.status == 202
+    response = await handler.post(request({"jsonrpc": "2.0", "id": 9, "error": {}}))
+    assert response.status == 202
+
+
+@pytest.mark.asyncio
+async def test_a_request_without_a_method_is_refused(handler):
+    """Neither a request nor a response: the client would wait for nothing."""
+    response = await handler.post(request({"jsonrpc": "2.0", "id": 3, "params": {}}))
+    assert response.status == 400
+    assert response.body == {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "error": {
+            "code": INVALID_REQUEST,
+            "message": "Invalid request: a request needs a method, and a response "
+            "a result or an error",
+        },
+    }
+    response = await handler.post(request({"jsonrpc": "2.0", "id": [3]}))
+    assert (response.status, response.body["id"]) == (400, None)
 
 
 @pytest.mark.asyncio
@@ -573,13 +597,118 @@ def test_the_claude_command_adds_the_server_for_one_session():
 
 
 def test_the_codex_command_adds_the_server_for_one_session():
+    """Codex takes a value that isn't TOML as a string: no quotes of its own,
+    so one command for every shell."""
     assert codex_command("app", "http://localhost:8080/mcp") == (
-        """codex -c 'mcp_servers.app.url="http://localhost:8080/mcp"'"""
+        'codex -c "mcp_servers.app.url=http://localhost:8080/mcp"'
     )
-    assert codex_command("app", "http://h:8080/mcp", "s3cret") == (
-        """codex -c 'mcp_servers.app.url="http://h:8080/mcp"' """
-        """-c 'mcp_servers.app.http_headers={Authorization="Bearer s3cret"}'"""
+    for shell in SHELLS:
+        assert codex_command("app", "http://h:8080/mcp", "s3cret", shell) == (
+            'codex -c "mcp_servers.app.url=http://h:8080/mcp" '
+            '-c "mcp_servers.app.http_headers.Authorization=Bearer s3cret"'
+        )
+    # A key shells would change: quoted for bash and zsh only
+    assert shlex.split(codex_command("app", "http://h/mcp", 'a$b"c'))[-1] == (
+        'mcp_servers.app.http_headers.Authorization=Bearer a$b"c'
     )
+    with pytest.raises(ValueError, match="A cmd command cannot hold"):
+        codex_command("app", "http://h/mcp", "a%b", "cmd")
+
+
+def test_the_claude_command_for_windows_shells():
+    config = (
+        '{"mcpServers":{"app":{"type":"http","url":"http://h/mcp",'
+        '"headers":{"Authorization":"Bearer s3cret"}}}}'
+    )
+    quoted = '"' + config.replace('"', '\\"') + '"'
+    assert claude_command("app", "http://h/mcp", "s3cret", "cmd") == (
+        f"claude --mcp-config {quoted}"
+    )
+    # --% passes the rest of the line as it is, in PowerShell 5.1 and 7
+    assert claude_command("app", "http://h/mcp", "s3cret", "powershell") == (
+        f"claude --% --mcp-config {quoted}"
+    )
+    # Characters these shells change are refused, not quoted wrong
+    for key in ("a%b", 'a"b', "a&b", "a|b", "a^b", "a<b>", "a!b", "a\\b"):
+        for shell in ("cmd", "powershell"):
+            with pytest.raises(ValueError, match=f"A {shell} command cannot hold"):
+                claude_command("app", "http://h/mcp", key, shell)
+    with pytest.raises(ValueError, match="shell is one of posix, cmd, powershell"):
+        claude_command("app", "http://h/mcp", shell="fish")
+
+
+# A name, URL and key using every plain character
+PLAIN_URL = "http://[::1]:8080/mcp"
+PLAIN_KEY = "k3Y ._:/@[]+=,~-"
+
+
+def _arguments_through(shell, command, tmp_path):
+    """The arguments ``command`` gives its program, run in ``shell`` as a user
+    would paste it: a stand-in program in place of claude or codex prints
+    them."""
+    script = tmp_path / "arguments.py"
+    script.write_text("import json, sys\nprint(json.dumps(sys.argv[1:]))\n")
+    rest = command.split(" ", 1)[1]
+    if shell in ("cmd", "powershell", "pwsh"):
+        stand_in = f'"{sys.executable}" "{script}"'
+        if shell == "cmd":
+            # /s: what follows /c is run as it is, its outer quotes removed
+            run = f'cmd /d /s /c "{stand_in} {rest}"'
+        else:
+            pasted = tmp_path / "pasted.ps1"
+            pasted.write_text(f"& {stand_in} {rest}\n")
+            run = [shell, "-NoProfile", "-NonInteractive"]
+            run += ["-ExecutionPolicy", "Bypass", "-File", str(pasted)]
+    else:
+        stand_in = f"{shlex.quote(sys.executable)} {shlex.quote(str(script))}"
+        run = [shell, "-c", f"{stand_in} {rest}"]
+    done = subprocess.run(run, capture_output=True, text=True, check=True, timeout=60)
+    return json.loads(done.stdout)
+
+
+POSIX_SHELLS = ("sh", "bash", "zsh")
+WINDOWS_SHELLS = ("cmd", "powershell", "pwsh")
+
+
+@pytest.mark.parametrize("shell", POSIX_SHELLS + WINDOWS_SHELLS)
+def test_the_commands_work_in_their_shells(shell, tmp_path):
+    """Each command, pasted in the shell it is printed for, gives Claude Code
+    and Codex the server's name, URL and key unchanged."""
+    windows = shell in WINDOWS_SHELLS
+    if windows != (sys.platform == "win32") or shutil.which(shell) is None:
+        pytest.skip(f"no {shell} here")
+    flavor = "posix" if not windows else "cmd" if shell == "cmd" else "powershell"
+
+    claude = claude_command("app", PLAIN_URL, PLAIN_KEY, flavor)
+    config = json.loads(_arguments_through(shell, claude, tmp_path)[1])
+    assert config == {
+        "mcpServers": {
+            "app": {
+                "type": "http",
+                "url": PLAIN_URL,
+                "headers": {"Authorization": f"Bearer {PLAIN_KEY}"},
+            }
+        }
+    }
+    codex = codex_command("app", PLAIN_URL, PLAIN_KEY, flavor)
+    assert _arguments_through(shell, codex, tmp_path) == [
+        "-c",
+        f"mcp_servers.app.url={PLAIN_URL}",
+        "-c",
+        f"mcp_servers.app.http_headers.Authorization=Bearer {PLAIN_KEY}",
+    ]
+    if not windows:  # and any key, for bash and zsh
+        key = "a'b\"c$d`e\\f!g%h&i|j"
+        claude = claude_command("it's", PLAIN_URL, key)
+        config = json.loads(_arguments_through(shell, claude, tmp_path)[1])
+        assert (
+            config["mcpServers"]["it's"]["headers"]["Authorization"] == f"Bearer {key}"
+        )
+        codex = codex_command("app", PLAIN_URL, key)
+        arguments = _arguments_through(shell, codex, tmp_path)
+        assert (
+            arguments[-1] == f"mcp_servers.app.http_headers.Authorization=Bearer {key}"
+        )
 
 
 # -----------------------------------------------------------------------------
@@ -1129,8 +1258,17 @@ async def test_off_until_enabled_then_announced(monkeypatch, capsys, caplog):
             mcp.enabled = True
             out = capsys.readouterr().out
             assert f"MCP server available at {mcp.http.url}" in out
-            assert claude_command(mcp.name, mcp.http.url, mcp.http.secret) in out
-            assert codex_command(mcp.name, mcp.http.url, mcp.http.secret) in out
+            name, url, secret = mcp.name, mcp.http.url, mcp.http.secret
+            for label, command in (
+                ("Claude Code, bash or zsh", claude_command(name, url, secret)),
+                ("Claude Code, cmd", claude_command(name, url, secret, "cmd")),
+                (
+                    "Claude Code, PowerShell",
+                    claude_command(name, url, secret, "powershell"),
+                ),
+                ("Codex, any shell", codex_command(name, url, secret)),
+            ):
+                assert f"  {label}:\n    {command}\n" in out
             status, _ = await post(session, server)
             assert status == 200
 
@@ -1500,6 +1638,24 @@ async def test_a_key_set_before_start_is_shown(monkeypatch, capsys):
 
 
 @pytest.mark.asyncio
+async def test_a_key_windows_shells_change_gets_bash_commands_only(monkeypatch, capsys):
+    monkeypatch.setenv("TRAME_ARGS", "--mcp")
+    server = new_server()
+    mcp = server.mcp
+    mcp.http.secret = "100%"
+    await start(server)
+    try:
+        out = capsys.readouterr().out
+        assert "Claude Code, bash or zsh" in out
+        assert "Codex, bash or zsh" in out
+        assert "cmd:" not in out
+        assert "PowerShell:" not in out
+        assert "No cmd or PowerShell commands" in out
+    finally:
+        await server.stop()
+
+
+@pytest.mark.asyncio
 async def test_mcp_hide_secret(monkeypatch, capsys):
     monkeypatch.setenv("TRAME_ARGS", "--mcp --mcp-hide-secret")
     server = new_server()
@@ -1508,7 +1664,8 @@ async def test_mcp_hide_secret(monkeypatch, capsys):
     await start(server)
     try:
         out = capsys.readouterr().out
-        assert "Bearer <secret>" in out
+        assert out.count("Bearer <secret>") == 4  # in every command
+        assert "Codex, any shell" in out
         assert mcp.http.secret not in out
         assert "The MCP key is not shown (--mcp-hide-secret)." in out
         assert "key generated" not in out

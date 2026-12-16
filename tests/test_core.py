@@ -325,7 +325,7 @@ def test_the_name_is_safe_for_agents():
     mcp = get_server(f"my.app {number}").mcp
     assert mcp.name == f"my_app_{number}"  # the server's, made safe
 
-    for name in ("my.app", "my app", "a=b", "café"):
+    for name in ("my.app", "my app", "a=b", "café", "app\n"):
         with pytest.raises(ValueError, match="may only hold letters"):
             mcp.name = name
         with pytest.raises(ValueError, match="may only hold letters"):
@@ -556,7 +556,7 @@ def test_tool_names_use_the_characters_clients_accept(mcp, caplog):
     def fn():
         pass
 
-    for bad in ("has space", "émoji", "a/b", 3):
+    for bad in ("has space", "émoji", "a/b", "x\n", 3, ["x"]):
         with pytest.raises(ValueError, match="A tool name is 1-128 of"):
             mcp.tool(fn, name=bad)
     mcp.tool(fn, name="with-dash_and_underscore")

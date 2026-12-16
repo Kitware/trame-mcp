@@ -9,7 +9,7 @@ import re
 import pytest
 from trame.app import get_server
 
-from trame_mcp import Image
+from trame_mcp import Blocks, Image
 from trame_mcp.call_log import shorten
 
 SESSION = "abcdef0123456789"
@@ -97,8 +97,8 @@ def tools(mcp):
         return text
 
     @mcp.tool
-    def snapshot() -> list:
-        return [Image(b"\x89PNG" * 10), "a view"]
+    def snapshot() -> Blocks:
+        return Blocks(Image(b"\x89PNG" * 10), "a view")
 
     @mcp.resource("trame://info", mime_type="application/json")
     def info():

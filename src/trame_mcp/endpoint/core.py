@@ -53,6 +53,7 @@ import base64
 import ipaddress
 import json
 import logging
+import re
 import secrets
 import shlex
 from collections.abc import Awaitable, Callable, Mapping
@@ -88,6 +89,7 @@ DEFAULT_PORTS = {"http": 80, "https": 443}
 
 __all__ = [
     "HTTP",
+    "SHELLS",
     "HTTPRequest",
     "HTTPResponse",
     "HTTPTransport",
@@ -131,27 +133,90 @@ def is_loopback(host) -> bool:
         return False
 
 
-def claude_command(name, url, secret=None):
+#: The shells the connection commands are written for: ``"posix"`` (bash,
+#: zsh), ``"cmd"`` and ``"powershell"`` (Windows PowerShell 5.1 and PowerShell 7)
+SHELLS = ("posix", "cmd", "powershell")
+# The characters every shell passes on as they are: inside double quotes, and
+# in cmd and after PowerShell's --% outside them
+_PLAIN = re.compile(r"[A-Za-z0-9 ._:/@\[\]+=,~-]*")
+
+
+def _check_shell(shell):
+    if shell not in SHELLS:
+        msg = f"shell is one of {', '.join(SHELLS)}, got {shell!r}"
+        raise ValueError(msg)
+
+
+def _is_plain(*values) -> bool:
+    """Whether ``values`` (None for none) are written the same in every shell:
+    letters, digits, spaces and ``._:/@[]+=,~-``. The connection commands
+    for cmd and PowerShell take only those."""
+    return all(_PLAIN.fullmatch(value) for value in values if value)
+
+
+def _check_plain(shell, *values):
+    found = {c for value in values if value for c in value if not _is_plain(c)}
+    if found:
+        msg = (
+            f"A {shell} command cannot hold {''.join(sorted(found))!r}: names, URLs "
+            "and keys of letters, digits, spaces and ._:/@[]+=,~- only"
+        )
+        raise ValueError(msg)
+
+
+def claude_command(name, url, secret=None, shell="posix"):
     """A Claude Code command starting a session with this server added for
     that session only (``--mcp-config``), next to the user's own MCP
-    servers. ``secret`` is the key, sent as a bearer token."""
+    servers. ``secret`` is the key, sent as a bearer token.
+
+    ``shell`` is where the command is run (:data:`SHELLS`). The JSON it holds
+    needs quotes that each shell writes its own way: ``"posix"`` quotes it
+    with single quotes, and ``"cmd"`` and ``"powershell"`` with ``\\"``, after
+    PowerShell's ``--%``, which passes the rest of the line as it is. Those two
+    raise ``ValueError`` unless the name, URL and key are plain: letters,
+    digits, spaces and ``._:/@[]+=,~-``."""
+    _check_shell(shell)
     server = {"type": "http", "url": url}
     if secret:
         server["headers"] = {"Authorization": f"Bearer {secret}"}
     config = json.dumps({"mcpServers": {name: server}}, separators=(",", ":"))
-    return f"claude --mcp-config {shlex.quote(config)}"
+    if shell == "posix":
+        return f"claude --mcp-config {shlex.quote(config)}"
+    _check_plain(shell, name, url, secret)
+    quoted = '"' + config.replace('"', '\\"') + '"'
+    stop_parsing = "--% " if shell == "powershell" else ""
+    return f"claude {stop_parsing}--mcp-config {quoted}"
 
 
-def codex_command(name, url, secret=None):
+def codex_command(name, url, secret=None, shell="posix"):
     """A Codex command starting a session with this server added for that
-    session only: each ``-c`` overrides one config value (TOML) for the
-    run, here the server's entry under ``mcp_servers``. ``secret`` is the
-    key, sent as a bearer token."""
-    overrides = [f"mcp_servers.{name}.url={json.dumps(url)}"]
+    session only: each ``-c`` overrides one config value for the run, here
+    the server's entry under ``mcp_servers``. ``secret`` is the key, sent as
+    a bearer token.
+
+    Codex takes a value that isn't TOML as a string, so the overrides hold no
+    quotes of their own. With a plain name, URL and key (as
+    :func:`claude_command` takes them), the command is the same in every
+    shell. Otherwise ``"posix"`` quotes it for those shells, and ``"cmd"`` and
+    ``"powershell"`` raise ``ValueError``."""
+    _check_shell(shell)
+    overrides = [f"mcp_servers.{name}.url={url}"]
     if secret:
-        header = json.dumps(f"Bearer {secret}")
-        overrides.append(f"mcp_servers.{name}.http_headers={{Authorization={header}}}")
-    return " ".join(["codex", *(f"-c {shlex.quote(o)}" for o in overrides)])
+        overrides.append(
+            f"mcp_servers.{name}.http_headers.Authorization=Bearer {secret}"
+        )
+    if _is_plain(name, url, secret):
+        quoted = [f'"{override}"' for override in overrides]
+    else:
+        if shell != "posix":
+            _check_plain(shell, name, url, secret)
+        quoted = [shlex.quote(override) for override in overrides]
+    return " ".join(["codex", *(f"-c {override}" for override in quoted)])
+
+
+# What the commands hold in place of a hidden key, until the placeholder
+# replaces it
+_STAND_IN = "MCP-KEY-NOT-SHOWN"
 
 
 def print_mcp_informations(mcp):
@@ -162,13 +227,33 @@ def print_mcp_informations(mcp):
     it may run while ``server.mcp`` is being created."""
     http = mcp.http
     url, name = http.url, mcp.name
-    # As the WebSocket secret: shown, unless --mcp-hide-secret
+    # As the WebSocket secret: shown, unless --mcp-hide-secret. The placeholder
+    # is replaced by hand, so it is quoted as a plain key would be.
     hidden = mcp._shared.hide_secret
-    secret = SECRET_PLACEHOLDER if hidden else http.secret
+    secret = _STAND_IN if hidden else http.secret
+    plain = _is_plain(name, url, secret)
+    commands = [("Claude Code, bash or zsh", claude_command(name, url, secret))]
+    if plain:
+        commands += [
+            ("Claude Code, cmd", claude_command(name, url, secret, "cmd")),
+            (
+                "Claude Code, PowerShell",
+                claude_command(name, url, secret, "powershell"),
+            ),
+        ]
+    codex = "Codex, any shell" if plain else "Codex, bash or zsh"
+    commands.append((codex, codex_command(name, url, secret)))
     print()
     print(f"MCP server available at {url}")
-    print(f"  {claude_command(name, url, secret)}")
-    print(f"  {codex_command(name, url, secret)}")
+    for label, command in commands:
+        shown = command.replace(_STAND_IN, SECRET_PLACEHOLDER) if hidden else command
+        print(f"  {label}:")
+        print(f"    {shown}")
+    if not plain:
+        print(
+            "  No cmd or PowerShell commands: the MCP key or URL holds characters\n"
+            "  these shells change."
+        )
     if hidden:
         print("  The MCP key is not shown (--mcp-hide-secret).")
     elif http._secret_generated:
@@ -584,6 +669,9 @@ class MCPEndpoint:
                 watching.cancel()
         else:
             response = await protocol.handle(message, session=session)
+            if response is not None:
+                # Not a request, so nothing to answer but why it is refused
+                return HTTPResponse(400, response)
         if response is None:
             # Notification or client response: acknowledge without a body
             return HTTPResponse(202)
